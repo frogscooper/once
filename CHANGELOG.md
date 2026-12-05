@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.3.0 (2026-11-06)
+## 0.3.0 (2026-12-05)
 
+- Native Rust acceleration core (`once._native` via PyO3 + Maturin) with direct CPython `vectorcall` tool wrappers, hardware-accelerated SHA-256 key/hash generation, bundled SQLite with prepared statements, non-blocking async SQLite claims/finishes, and a zero-syscall WAL `-shm` header-validated replay cache (100×–270× faster replays, 18×–25× faster file-backed cold writes). Prebuilt wheels are published for Linux, macOS, and Windows.
 - Intents: `@once.tool(intent=intent("refund", id={"order_id": str}, match={"amount": within(pct=1), "memo": ignore}))`. The `id` fields, after their normalizers, pick the record. The other fields are stored with it and checked on a replay by their matchers: `exact` (the default), `ignore`, `within(abs=, pct=)`, `equal_after(fn)` or any `(stored, new) -> bool`. A replay outside them raises `KeyConflict` naming each field, with `.detail`. Replays are always compared with the first call, so tolerances don't add up. The key comes from `name@version`, not the function name. The framework helpers take `intent=` too. See `docs/intents.md`.
 - Records have an `args` column holding an intent's compared arguments, added to existing SQLite and Postgres tables on open. `once show` and `once ls --json` print it. `Store.claim` and `Store.renew` take an optional `args`; it is only passed for tools with an intent, so stores without it keep working for other tools.
 - A verify function with a parameter named `stored` also gets the first call's compared arguments.
