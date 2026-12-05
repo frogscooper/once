@@ -12,17 +12,19 @@ Once(path=None, *, store=None, ...)
 
 ## SQLite
 
-The default. One table, `effects`, in WAL mode with a busy timeout (`Once(busy_timeout=5.0)`, in seconds):
+The default. One table, `effects`, in WAL mode with `PRAGMA synchronous=NORMAL` and a busy timeout (`Once(busy_timeout=5.0)`, in seconds):
 
 ```sql
 CREATE TABLE effects (key TEXT PRIMARY KEY, status TEXT NOT NULL, result TEXT,
   error TEXT, args_hash TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-  expires_at TEXT, args TEXT);
+  expires_at TEXT, args TEXT) WITHOUT ROWID;
 ```
 
-`args` holds the compared arguments of a tool with an [intent](intents.md), and is empty for other tools. Older databases get the `expires_at` and `args` columns added when they are opened.
+New tables are created `WITHOUT ROWID`; tables from older versions keep their layout. `args` holds the compared arguments of a tool with an [intent](intents.md), and is empty for other tools. Older databases get the `expires_at` and `args` columns added when they are opened.
 
-Each thread gets its own connection in autocommit mode, so every statement is its own transaction. This works across threads and processes on one machine. SQLite over a network filesystem is not supported.
+SQLite is bundled in the wheel (compiled in through `rusqlite`), so there is no system SQLite dependency. Each thread gets its own connection in autocommit mode, with cached prepared statements, so every statement is its own transaction. With `synchronous=NORMAL` in WAL mode, a committed write is durable against a process crash or `SIGKILL`: it is in the OS page cache and checkpoints periodically. A power loss or OS crash can lose the most recent transactions; use Postgres if that is not good enough.
+
+Async SQLite claims and finishes use a non-blocking fast path (`busy_timeout=0`). On `SQLITE_BUSY` they fall back to `asyncio.to_thread`; Postgres and custom stores always run in worker threads. This works across threads and processes on one machine. SQLite over a network filesystem is not supported.
 
 ## Postgres
 

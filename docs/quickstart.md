@@ -68,7 +68,7 @@ async def run_step(run_id: str) -> None:
         await post_message("#ops", "deploy done")
 ```
 
-Store calls run in worker threads with `asyncio.to_thread`, so the event loop is not blocked.
+Async store steps don't block the loop: local SQLite claims and finishes use a non-blocking fast path, with an `asyncio.to_thread` fallback when the database is busy; Postgres and custom stores run in worker threads.
 
 ## When something goes wrong
 

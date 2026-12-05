@@ -26,13 +26,19 @@ with once.scope("order_456"):
 pip install agent-once
 ```
 
-The import name is `once`. It needs Python 3.10 or newer and has no dependencies. Extras add optional pieces:
+The import name is `once`. It needs Python 3.10 or newer and has no runtime dependencies. Wheels for Linux, macOS and Windows bundle the Rust core and SQLite; building from the sdist needs a Rust toolchain. Extras add optional pieces:
 
 | extra | adds |
 |-------|------|
 | `postgres` | `PostgresStore` (psycopg 3) |
 | `stripe` | the Stripe client for `stripe_verifier` |
 | `otel` | OpenTelemetry spans |
+
+The `mcp`, `langchain`, `openai-agents`, `pydantic-ai` and `crewai` extras install the frameworks for the [integrations](integrations/index.md).
+
+## Performance
+
+Key, hash and JSON handling runs in a small Rust extension (`once._native`), and settled replays come from a WAL `-shm` cache without a SQLite call. In `benchmarks/bench.py`, replays are sub-microsecond (over 1M ops/s, 100x-270x faster than the pure-Python path), and file-backed SQLite cold writes are 18x-25x faster. [Backends](backends.md#sqlite) has the storage details.
 
 ## Where to go next
 

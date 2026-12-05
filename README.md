@@ -14,7 +14,7 @@ Docs: https://frogscooper.dev/once/
 pip install agent-once
 ```
 
-The import name is `once`. Python 3.10+, no dependencies. For the Postgres store, `pip install 'agent-once[postgres]'` (adds psycopg 3).
+The import name is `once`. Python 3.10+, no runtime dependencies. Wheels for Linux, macOS and Windows bundle the Rust core and SQLite; building from the sdist needs a Rust toolchain (1.89+). For the Postgres store, `pip install 'agent-once[postgres]'` (adds psycopg 3).
 
 ## Quickstart
 
@@ -74,7 +74,7 @@ Register the decorated function with your agent framework as a normal tool. See 
 
 ## Keys
 
-The key is `sha256(canonical_json([tool_name, args, scope]))` as hex, where `canonical_json` is `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)`. Putting the three parts in one JSON array means they cannot run into each other, so different inputs always give different keys. A scope of `None` and `""` are different. Arguments are bound to the function signature with defaults filled in, so `charge_card(1000, "cus_123")` and `charge_card(amount=1000, customer="cus_123")` get the same key. Arguments must be JSON serializable.
+The key is `sha256(canonical_json([tool_name, args, scope]))` as hex, where `canonical_json` is byte-for-byte the same as `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)`. Putting the three parts in one JSON array means they cannot run into each other, so different inputs always give different keys. A scope of `None` and `""` are different. Arguments are bound to the function signature with defaults filled in, so `charge_card(1000, "cus_123")` and `charge_card(amount=1000, customer="cus_123")` get the same key. Arguments must be JSON serializable.
 
 The scope is usually a run, order, or step id. Set it with `with once.scope(...)` or pass `scope=` to `execute`. Without a scope, the same call with the same arguments only ever runs once, which is often not what you want for things like "send a reminder".
 
@@ -235,7 +235,7 @@ async def run_step(run_id: str) -> None:
         await post_message("#ops", "deploy done")
 ```
 
-The rules are the same as for sync calls. Coroutines on one event loop with the same key wait for the first one and get its result. A sync and an async caller in the same process, or callers on two event loops, also wait for whoever started first and get its result. Other processes see `pending`, or wait up to `wait` seconds. One exception: a blocking sync call on the event loop thread, for a key that a coroutine on that same loop is running, raises `EffectPending` instead of deadlocking. SQLite calls run in worker threads with `asyncio.to_thread`, so the loop is not blocked.
+The rules are the same as for sync calls. Coroutines on one event loop with the same key wait for the first one and get its result. A sync and an async caller in the same process, or callers on two event loops, also wait for whoever started first and get its result. Other processes see `pending`, or wait up to `wait` seconds. One exception: a blocking sync call on the event loop thread, for a key that a coroutine on that same loop is running, raises `EffectPending` instead of deadlocking. Async store steps don't block the loop: local SQLite claims and finishes use a non-blocking fast path, with an `asyncio.to_thread` fallback when the database is busy; Postgres and custom stores always run in worker threads.
 
 `timeout=` uses `asyncio.wait_for`; the call is cancelled and the record is marked unknown. If the task is cancelled while the tool runs, the record is marked unknown and `CancelledError` is re-raised. `verify` can be a plain or an async function. `aexecute` also accepts a plain function and runs it in a worker thread.
 
@@ -368,15 +368,21 @@ once gc --expired                        # delete done records past their ttl
 
 `gc --older-than` only deletes done records unless you pass `--status`. Deleting a pending or unknown record means the call can run again, so do that with `reset` after checking. `reset` refuses a pending record, whose call may still be running, unless you pass `--force`. The same operations are on `Once` as `records(status=..., limit=...)`, `purge(older_than_seconds, status=..., expired=...)` and `reset(key)`.
 
+## Performance
+
+The hot path is native. `canonical_json`, `make_key`, `args_hash` and JSON result encoding and decoding run in Rust in `once._native`, with hardware-accelerated SHA-256 where the CPU supports it, and `@once.tool` wraps the function in a native `vectorcall` wrapper. A settled replay is served from a WAL `-shm` header-validated cache without a SQLite call; another process or a raw SQLite connection invalidates it immediately. In `benchmarks/bench.py`, replays are sub-microsecond (over 1M ops/s, 100x-270x faster than the pure-Python path), and file-backed SQLite cold writes are 18x-25x faster.
+
 ## Storage
 
-One table in SQLite, in WAL mode with a busy timeout:
+One table in SQLite, in WAL mode with `PRAGMA synchronous=NORMAL` and a busy timeout:
 
 ```sql
 CREATE TABLE effects (key TEXT PRIMARY KEY, status TEXT NOT NULL, result TEXT,
   error TEXT, args_hash TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-  expires_at TEXT, args TEXT);
+  expires_at TEXT, args TEXT) WITHOUT ROWID;
 ```
+
+New tables are created `WITHOUT ROWID`; tables from older versions keep their layout. SQLite is bundled in the wheel (compiled in through `rusqlite`), so there is no system SQLite dependency, and each thread gets its own connection with cached prepared statements. `synchronous=NORMAL` in WAL mode is durable against a process crash or `SIGKILL`: a committed write is in the OS page cache and checkpoints periodically. A power loss or OS crash can lose the most recent transactions; use Postgres if that is not good enough.
 
 `args` holds the compared arguments of a tool with an [intent](https://frogscooper.dev/once/intents/), and is empty for other tools. Databases and Postgres tables made before `expires_at` or `args` existed get the missing columns, and the `expires_at` index, added when `Once` opens them; old records never expire. With `PostgresStore(create=False)` the user still needs the right to `ALTER` the table and create the index once, or you can add them yourself.
 

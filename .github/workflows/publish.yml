@@ -57,6 +57,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -87,6 +90,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}

@@ -103,7 +103,7 @@ The key is
 sha256(canonical_json([tool_name, args, scope]))
 ```
 
-as hex, where `canonical_json` is `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)`. The three parts go in one JSON array, so no choice of name, arguments or scope can collide with another. `make_key(tool_name, args, scope=None)` (from `once`) computes it.
+as hex, where `canonical_json` is byte-for-byte the same as `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)`. The three parts go in one JSON array, so no choice of name, arguments or scope can collide with another. `make_key(tool_name, args, scope=None)` (from `once`) computes it.
 
 Arguments are bound to the function signature with defaults filled in, so `charge_card(1000, "cus_123")` and `charge_card(amount=1000, customer="cus_123")` get the same key. `@once.tool(exclude=("ctx",))` leaves parameters out of the key; they are still passed to the function.
 
@@ -143,7 +143,7 @@ A few things to know:
 
 - **Keys follow the JSON.** `10` and `10.0` give different keys. A tuple and a list with the same items give the same key, and so do `{1: "a"}` and `{"1": "a"}`, since JSON object keys are strings; a dict that mixes key types can't be serialized at all. Adding a parameter with a default changes every key for that tool, because defaults are part of the key, so old records stop matching. Leave the new parameter out with `exclude=`, or pass `key=` yourself.
 - **`execute` takes some names for itself.** `key`, `tool_name`, `scope`, `timeout`, `verify` and `ttl` go to `execute`, not to your function. If your function has a parameter with one of those names, use `@once.tool`, which passes all arguments through.
-- **Sync calls block the event loop.** A sync `execute` or sync tool called from async code holds the loop for the whole call, store access included. Use `aexecute` or an `async def` tool there. On the loop's thread, a sync call for a key a coroutine on that loop is running raises `EffectPending`.
+- **Sync calls block the event loop.** A sync `execute` or sync tool called from async code holds the loop for the whole call, store access included. Use `aexecute` or an `async def` tool there. On the loop's thread, a sync call for a key a coroutine on that loop is running raises `EffectPending`. Async calls don't block it: local SQLite claims and finishes take a non-blocking fast path, and fall back to worker threads when the database is busy.
 - **Calling the same key from inside its own call** raises `OnceError` instead of waiting on itself forever. Use a different key for the inner call.
 - **`close()` is not the end.** It closes the store's connections, including the SQLite connections other threads opened, and the next call opens new ones. Don't call it while other threads are mid-call; close once, at shutdown.
 - **MCP: pass `scope_arg`.** The default scope is the MCP session id, and a client that reconnects gets a new one, so a retry after a reconnect runs again. Name an argument that identifies the effect, like `scope_arg="order_id"`.
