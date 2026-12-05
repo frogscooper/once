@@ -154,7 +154,7 @@ enum NonStrKey {
 ///
 /// If `sort_keys` is true and `ensure_ascii` is true, output is byte-for-byte
 /// identical to Python's `canonical_json`.
-unsafe fn write_value(
+pub(crate) unsafe fn write_value(
     py: Python<'_>,
     ptr: *mut ffi::PyObject,
     out: &mut Vec<u8>,
@@ -994,5 +994,89 @@ pub fn fast_loads<'py>(py: Python<'py>, payload: Option<&str>) -> PyResult<Bound
     match payload {
         None => Ok(py.None().into_bound(py)),
         Some(s) => parse_json_str(py, s),
+    }
+}
+
+/// Return true if `ptr` is a deeply immutable JSON primitive (`None`, `bool`, `int`, `float`, `str`).
+///
+/// # Safety
+/// `ptr` must be a valid `PyObject*` with the GIL held.
+#[inline]
+pub unsafe fn is_json_immutable(ptr: *mut ffi::PyObject) -> bool {
+    unsafe {
+        if ptr == ffi::Py_None() || ptr == ffi::Py_True() || ptr == ffi::Py_False() {
+            return true;
+        }
+        let tp = ffi::Py_TYPE(ptr);
+        tp == &raw mut ffi::PyUnicode_Type
+            || tp == &raw mut ffi::PyLong_Type
+            || tp == &raw mut ffi::PyFloat_Type
+    }
+}
+
+/// Fast deep clone of a JSON-decoded Python object.
+///
+/// Immutable primitives (`None`, `bool`, `int`, `float`, `str`) are simply
+/// `Py_INCREF`'d; `dict` and `list` containers are freshly allocated so caller
+/// mutations never corrupt cached templates.
+///
+/// # Safety
+/// `ptr` must be a valid `PyObject*` produced by JSON decoding, with the GIL held.
+pub unsafe fn clone_json_py(
+    py: Python<'_>,
+    ptr: *mut ffi::PyObject,
+) -> PyResult<*mut ffi::PyObject> {
+    unsafe {
+        if is_json_immutable(ptr) {
+            ffi::Py_INCREF(ptr);
+            return Ok(ptr);
+        }
+        let tp = ffi::Py_TYPE(ptr);
+        if tp == &raw mut ffi::PyDict_Type {
+            let new_dict = ffi::PyDict_New();
+            if new_dict.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            let mut pos: ffi::Py_ssize_t = 0;
+            let mut k: *mut ffi::PyObject = ptr::null_mut();
+            let mut v: *mut ffi::PyObject = ptr::null_mut();
+            while ffi::PyDict_Next(ptr, &mut pos, &mut k, &mut v) != 0 {
+                let v_clone = match clone_json_py(py, v) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        ffi::Py_DECREF(new_dict);
+                        return Err(e);
+                    }
+                };
+                let rc = ffi::PyDict_SetItem(new_dict, k, v_clone);
+                ffi::Py_DECREF(v_clone);
+                if rc != 0 {
+                    ffi::Py_DECREF(new_dict);
+                    return Err(PyErr::fetch(py));
+                }
+            }
+            return Ok(new_dict);
+        }
+        if tp == &raw mut ffi::PyList_Type {
+            let len = ffi::PyList_GET_SIZE(ptr);
+            let new_list = ffi::PyList_New(len);
+            if new_list.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            for i in 0..len {
+                let item = ffi::PyList_GET_ITEM(ptr, i);
+                let item_clone = match clone_json_py(py, item) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        ffi::Py_DECREF(new_list);
+                        return Err(e);
+                    }
+                };
+                ffi::PyList_SET_ITEM(new_list, i, item_clone);
+            }
+            return Ok(new_list);
+        }
+        ffi::Py_INCREF(ptr);
+        Ok(ptr)
     }
 }

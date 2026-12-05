@@ -4,6 +4,8 @@ mod hash;
 mod json;
 mod store;
 mod time_fmt;
+mod tool;
+mod wal_cache;
 
 use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
@@ -36,6 +38,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(now_iso, m)?)?;
     m.add_function(wrap_pyfunction!(expiry_iso, m)?)?;
     m.add_function(wrap_pyfunction!(age_seconds, m)?)?;
+    m.add_function(wrap_pyfunction!(tool::make_fast_tool, m)?)?;
+    m.add_function(wrap_pyfunction!(tool::miss_sentinel, m)?)?;
     m.add_class::<store::NativeSQLiteStore>()?;
+    m.add_class::<tool::NativeInFlight>()?;
     Ok(())
 }
