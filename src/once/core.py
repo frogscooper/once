@@ -20,12 +20,13 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar, cast, overload
 
+from ._native import NativeInFlight, make_fast_tool, miss_sentinel
 from ._native import fast_dumps as _native_dumps
 from ._native import fast_loads as _native_loads
 from ._otel import active_tracer, aspan, span
 from .exceptions import EffectFailed, EffectPending, EffectUnknown, KeyConflict, OnceError
 from .hooks import Event, Hook, Hooks, Kind, Outcome, acall_hook, call_sync_hook, logger
-from .intent import Intent
+from .intent import Intent, _keep, exact, ignore, within
 from .key import canonical_json, key_and_hash_for_call
 from .store import Record, SQLiteStore, Status, Store, _now, expiry, open_store
 
@@ -63,6 +64,7 @@ _active: ContextVar[tuple[tuple[int, str, list[bool]], ...]] = ContextVar("once_
 _sha256 = hashlib.sha256
 _LOADS = _native_loads
 _NO_EXCLUDE: frozenset[str] = frozenset()
+_MISS = miss_sentinel()
 
 
 class _SigPlan:
@@ -387,6 +389,7 @@ class Once:
         self._locks_guard = threading.Lock()
         self._inflight: dict[str, _InFlight] = {}
         self._inflight_guard = threading.Lock()
+        self._native_inflight = NativeInFlight()
 
     # public API
 
@@ -506,26 +509,71 @@ class Once:
             marker = (func, tool_name, verify, skip, seconds, key, intent)
             tool_json = canonical_json(tool_name)
             intent_tag_json = canonical_json(intent.tag) if intent is not None else None
+            use_fast = type(self.store) is SQLiteStore and plan.simple
 
             if inspect.iscoroutinefunction(func):
-
-                @functools.wraps(func)
-                async def awrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
-                    call = self._prepare(
-                        func,
-                        tool_name,
-                        args,
-                        kwargs,
-                        None,
-                        None,
-                        skip,
-                        key,
-                        intent,
-                        plan=plan,
-                        tool_json=tool_json,
-                        intent_tag_json=intent_tag_json,
+                # For async key= tools, let _prepare call key_fn once unless no key_fn.
+                if use_fast and key is None:
+                    param_specs, key_idx, intent_spec = _build_fast_specs(
+                        plan, skip, intent, intent_tag_json
                     )
-                    return await self._arun(call, True, timeout, verify, self._pick(seconds))
+                    fast_replay = make_fast_tool(
+                        self,
+                        self.store,
+                        cast(SQLiteStore, self.store)._native,
+                        self._native_inflight,
+                        func,
+                        func,
+                        tool_json,
+                        param_specs,
+                        plan.n_pos,
+                        key_idx,
+                        seconds,
+                        False,
+                        True,
+                        None,
+                        intent_spec,
+                    )
+
+                    @functools.wraps(func)
+                    async def awrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+                        hit = fast_replay(*args, **kwargs)
+                        if hit is not _MISS:
+                            return hit
+                        call = self._prepare(
+                            func,
+                            tool_name,
+                            args,
+                            kwargs,
+                            None,
+                            None,
+                            skip,
+                            key,
+                            intent,
+                            plan=plan,
+                            tool_json=tool_json,
+                            intent_tag_json=intent_tag_json,
+                        )
+                        return await self._arun(call, True, timeout, verify, self._pick(seconds))
+                else:
+
+                    @functools.wraps(func)
+                    async def awrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+                        call = self._prepare(
+                            func,
+                            tool_name,
+                            args,
+                            kwargs,
+                            None,
+                            None,
+                            skip,
+                            key,
+                            intent,
+                            plan=plan,
+                            tool_json=tool_json,
+                            intent_tag_json=intent_tag_json,
+                        )
+                        return await self._arun(call, True, timeout, verify, self._pick(seconds))
 
                 awrapper.__once_tool__ = marker  # type: ignore[attr-defined]
                 return cast(Callable[P, R], awrapper)
@@ -550,6 +598,66 @@ class Once:
                 return result
 
             wrapper.__once_tool__ = marker  # type: ignore[attr-defined]
+            if use_fast:
+                param_specs, key_idx, intent_spec = _build_fast_specs(
+                    plan, skip, intent, intent_tag_json
+                )
+                can_cold = (
+                    timeout is None
+                    and verify is None
+                    and intent is None
+                    and key is None
+                    and not plan.has_key_param
+                )
+                precomputed_fb: Callable[..., Any] | None = None
+                if key is not None:
+
+                    def _keyfn_miss(
+                        pre_key: str,
+                        pre_hash: str,
+                        call_a: tuple[Any, ...],
+                        call_kw: dict[str, Any],
+                    ) -> R:
+                        call = self._prepare(
+                            func,
+                            tool_name,
+                            call_a,
+                            call_kw,
+                            None,
+                            None,
+                            skip,
+                            key,
+                            intent,
+                            plan=plan,
+                            tool_json=tool_json,
+                            intent_tag_json=intent_tag_json,
+                            precomputed=(pre_key, pre_hash),
+                        )
+                        result: R = self._run(call, timeout, verify, self._pick(seconds))
+                        return result
+
+                    precomputed_fb = _keyfn_miss
+                fast_sync = make_fast_tool(
+                    self,
+                    self.store,
+                    cast(SQLiteStore, self.store)._native,
+                    self._native_inflight,
+                    func,
+                    wrapper,
+                    tool_json,
+                    param_specs,
+                    plan.n_pos,
+                    key_idx,
+                    seconds,
+                    can_cold,
+                    False,
+                    key,
+                    intent_spec,
+                    precomputed_fb,
+                )
+                functools.update_wrapper(fast_sync, func)
+                fast_sync.__once_tool__ = marker
+                return cast(Callable[P, R], fast_sync)
             return wrapper
 
         if fn is not None:
@@ -720,6 +828,7 @@ class Once:
         plan: _SigPlan | None = None,
         tool_json: str | None = None,
         intent_tag_json: str | None = None,
+        precomputed: tuple[str, str] | None = None,
     ) -> _Call:
         if plan is None:
             plan = _get_sig_plan(func)
@@ -734,7 +843,9 @@ class Once:
             key = explicit
         stored: str | None = None
         compared: dict[str, Any] | None = None
-        if intent is not None:
+        if precomputed is not None:
+            key, h = precomputed
+        elif intent is not None:
             # The id fields pick the record; the compared fields are stored
             # with it and checked against the matchers on a replay.
             ident_json = intent.identity_json(call_args)
@@ -913,13 +1024,16 @@ class Once:
             self.store.finish(key, token, status, result, error, expires_at)
             return
         if not stored:
-            # Reset, purged, or taken over by verify after stale_after while
-            # this call ran. Its outcome is returned to the caller but not kept.
-            logger.warning(
-                "once: %s outcome of %s was not stored: the record changed while the call ran",
-                status.value,
-                key,
-            )
+            self._log_unstored(status.value, key)
+
+    def _log_unstored(self, status_value: str, key: str) -> None:
+        # Reset, purged, or taken over by verify after stale_after while
+        # this call ran. Its outcome is returned to the caller but not kept.
+        logger.warning(
+            "once: %s outcome of %s was not stored: the record changed while the call ran",
+            status_value,
+            key,
+        )
 
     def _give_back(self, key: str, token: str) -> None:
         """Undo a claim whose call never started, so the next caller runs it.
@@ -1128,6 +1242,9 @@ class Once:
                     local.done.wait()
                     trace.waited = True
                     continue
+                if self._native_inflight.wait(key):
+                    trace.waited = True
+                    continue
                 record = self._read_settled(trace)
                 if record is None:
                     continue  # deleted between claim and read
@@ -1334,11 +1451,11 @@ class Once:
             trace = _Trace(key, call.tool_name)
             if tr is None:
                 return await self._arun_guarded(
-                    call, is_async, timeout, verify, ttl, trace, read_first
+                    call, is_async, timeout, verify, ttl, trace, plain_sqlite, read_first
                 )
             async with aspan(trace):
                 return await self._arun_guarded(
-                    call, is_async, timeout, verify, ttl, trace, read_first
+                    call, is_async, timeout, verify, ttl, trace, plain_sqlite, read_first
                 )
         finally:
             finished[0] = True
@@ -1353,13 +1470,14 @@ class Once:
         ttl: float | None,
         trace: _Trace,
         plain_sqlite: bool = False,
+        read_first: bool = False,
     ) -> Any:
         key, h = call.key, call.args_hash
         loop_thread = threading.get_ident()
         slot, lock = await self._acquire_key_alock(key)
         try:
             record: Record | None = None
-            if plain_sqlite:
+            if read_first:
                 record = self.store.get(key)
                 if (
                     record is not None
@@ -1375,11 +1493,19 @@ class Once:
                     await self._aemit("replay", trace, record)
                     return _loads(record.result)
             for _ in range(_MAX_ROUNDS):
-                token, local = await self._astep(key, self._claim, key, h, call.stored, loop_thread)
+                if plain_sqlite:
+                    token, local = await self._aclaim_nowait(key, h, call.stored, loop_thread)
+                else:
+                    token, local = await self._astep(
+                        key, self._claim, key, h, call.stored, loop_thread
+                    )
                 if token is not None:
                     return await self._arun_owned(trace, token, call.invoke, is_async, timeout, ttl)
                 if local is not None:
                     await self._await_inflight(local)
+                    trace.waited = True
+                    continue
+                if await asyncio.to_thread(self._native_inflight.wait, key):
                     trace.waited = True
                     continue
                 record = await self._aread_settled(trace)
@@ -1474,6 +1600,20 @@ class Once:
             record = await asyncio.to_thread(self.store.get, trace.key)
         return record
 
+    async def _aclaim_nowait(
+        self, key: str, h: str, stored: str | None, owner: int
+    ) -> tuple[str | None, _InFlight | None]:
+        """Non-blocking native SQLite claim (0ms timeout), falling back to a thread on BUSY."""
+        native = cast(SQLiteStore, self.store)._native
+        with self._inflight_guard:
+            rc, token = native.try_claim_nowait(key, h, stored)
+            if rc == 1 and token is not None:
+                self._register(key, owner)
+                return token, None
+            if rc == 0:
+                return None, self._inflight.get(key)
+        return await self._astep(key, self._claim, key, h, stored, owner)
+
     async def _afinish(
         self,
         key: str,
@@ -1483,6 +1623,14 @@ class Once:
         error: str | None = None,
         expires_at: str | None = None,
     ) -> None:
+        if self._is_plain_sqlite():
+            native = cast(SQLiteStore, self.store)._native
+            rc = native.try_finish_nowait(key, token, status.value, result, error, expires_at)
+            if rc == 1:
+                return
+            if rc == 0:
+                self._log_unstored(status.value, key)
+                return
         # Shielded so the outcome is still written if we get cancelled again.
         await asyncio.shield(
             asyncio.to_thread(self._finish, key, token, status, result, error, expires_at)
@@ -1568,6 +1716,60 @@ class Once:
         await self._afinish(key, token, Status.DONE, result=payload, expires_at=_expiry(ttl))
         trace.status = Status.DONE
         return _loads(payload)
+
+
+def _build_fast_specs(
+    plan: _SigPlan,
+    skip: frozenset[str],
+    intent: Intent | None,
+    intent_tag_json: str | None,
+) -> tuple[
+    tuple[tuple[str, bool, Any, bool, bool], ...],
+    int | None,
+    tuple[Any, ...] | None,
+]:
+    """Build compact metadata tuples consumed once by Rust ``make_fast_tool``."""
+    defaults = plan.defaults
+    specs: list[tuple[str, bool, Any, bool, bool]] = []
+    idx_by_name: dict[str, int] = {}
+    key_idx: int | None = None
+    for i, name in enumerate(plan.all_names):
+        idx_by_name[name] = i
+        has_def = name in defaults
+        is_kp = name == KEY_PARAM
+        if is_kp:
+            key_idx = i
+        specs.append((name, has_def, defaults[name] if has_def else None, name in skip, is_kp))
+
+    if intent is None:
+        return tuple(specs), key_idx, None
+
+    id_specs: list[tuple[int, str, int, Any]] = []
+    for name, norm in intent.id.items():
+        if norm is _keep:
+            nkind = 0
+        elif norm is str:
+            nkind = 1
+        else:
+            nkind = 2
+        id_specs.append((idx_by_name[name], name, nkind, norm))
+
+    cmp_specs: list[tuple[int, str, int, float | None, float | None, Any]] = []
+    for i, name in enumerate(plan.all_names):
+        if name in skip or name == KEY_PARAM or name in intent.id:
+            continue
+        matcher = intent.match.get(name, exact)
+        if matcher is ignore:
+            continue
+        if matcher is exact:
+            cmp_specs.append((i, name, 0, None, None, None))
+        elif isinstance(matcher, within):
+            cmp_specs.append((i, name, 1, matcher.abs, matcher.pct, None))
+        else:
+            cmp_specs.append((i, name, 2, None, None, matcher))
+
+    tag_json = intent_tag_json if intent_tag_json is not None else canonical_json(intent.tag)
+    return tuple(specs), key_idx, (tag_json, tuple(id_specs), tuple(cmp_specs))
 
 
 def _resolve_future(fut: asyncio.Future[None]) -> None:

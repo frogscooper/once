@@ -1,9 +1,9 @@
 //! Native SQLite storage backend backed by bundled `rusqlite` with prepared
-//! statement caching and per-thread connections.
+//! statement caching, per-thread connections, and zero-syscall WAL `-shm`
+//! replay caching.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -14,8 +14,9 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyList, PyTuple};
 use rusqlite::{Connection, Error as SqlError, ErrorCode, OpenFlags, OptionalExtension, params};
 
-use crate::json::parse_json_str;
+use crate::json::{clone_json_py, is_json_immutable, parse_json_str};
 use crate::time_fmt::{cutoff_iso, next_token, now_iso};
+use crate::wal_cache::{IntentReplayLookup, ReplayLookup, WalReplayCache};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS effects (
@@ -28,7 +29,7 @@ CREATE TABLE IF NOT EXISTS effects (
     updated_at TEXT NOT NULL,
     expires_at TEXT,
     args TEXT
-)
+) WITHOUT ROWID
 ";
 
 const EXPIRES_INDEX: &str = "CREATE INDEX IF NOT EXISTS effects_expires_at ON effects (expires_at) \
@@ -39,6 +40,9 @@ const ADDED_COLUMNS: &[(&str, &str)] = &[("expires_at", "TEXT"), ("args", "TEXT"
 const SELECT_ONE_SQL: &str =
     "SELECT key, status, result, error, args_hash, created_at, updated_at, expires_at, args \
      FROM effects WHERE key = ?1";
+
+const SELECT_REPLAY_SQL: &str =
+    "SELECT status, result, args_hash, expires_at, args FROM effects WHERE key = ?1";
 
 const CLAIM_SQL: &str =
     "INSERT INTO effects (key, status, args_hash, created_at, updated_at, args) \
@@ -98,7 +102,7 @@ fn py_types(py: Python<'_>) -> PyResult<&'static PyStoreTypes> {
     })
 }
 
-fn sqlite_err_to_py(py: Python<'_>, err: SqlError) -> PyErr {
+pub fn sqlite_err_to_py(py: Python<'_>, err: SqlError) -> PyErr {
     let msg = err.to_string();
     if let Ok(types) = py_types(py) {
         let exc_type = types.op_error_cls.bind(py);
@@ -197,13 +201,25 @@ enum Pool {
     File(RwLock<HashMap<ThreadId, Arc<Mutex<Connection>>>>),
 }
 
+pub enum ReplayOutcome {
+    Miss,
+    Hit(Py<PyAny>),
+    Conflict(Option<String>),
+}
+
+pub enum IntentReplayOutcome {
+    Miss,
+    Hit(Py<PyAny>, Option<Py<PyAny>>),
+    Conflict(Option<String>),
+}
+
 #[pyclass]
 pub struct NativeSQLiteStore {
     path: String,
     busy_timeout: f64,
     is_memory: bool,
     pool: Pool,
-    generation: AtomicU64,
+    pub(crate) cache: WalReplayCache,
 }
 
 impl NativeSQLiteStore {
@@ -224,7 +240,8 @@ impl NativeSQLiteStore {
              PRAGMA synchronous=NORMAL;\
              PRAGMA temp_store=MEMORY;\
              PRAGMA cache_size=-16000;\
-             PRAGMA mmap_size=67108864;"
+             PRAGMA mmap_size=67108864;\
+             PRAGMA wal_autocheckpoint=10000;"
         ))?;
         Ok(conn)
     }
@@ -261,6 +278,7 @@ impl NativeSQLiteStore {
         loop {
             let res = self.with_conn(|conn| {
                 if !self.is_memory {
+                    let _ = conn.pragma_update(None, "page_size", 1024i64);
                     conn.pragma_update(None, "journal_mode", "WAL")?;
                 }
                 conn.execute_batch(SCHEMA)?;
@@ -268,7 +286,10 @@ impl NativeSQLiteStore {
                 Ok(())
             });
             match res {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.cache.ensure_mapped();
+                    return Ok(());
+                }
                 Err(e) if is_locked_error(&e) && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -327,9 +348,251 @@ impl NativeSQLiteStore {
         }
     }
 
+    /// Fast replay check for non-intent tools: checks WAL-shm validated cache
+    /// first (~35 ns), falling back to prepared SQLite SELECT and populating
+    /// the cache on hit.
     #[inline]
-    fn bump_gen(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
+    pub fn replay_done_fast(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        expected_hash: &str,
+    ) -> PyResult<ReplayOutcome> {
+        match self.cache.lookup_done(py, key, expected_hash)? {
+            ReplayLookup::Hit(val) => return Ok(ReplayOutcome::Hit(val)),
+            ReplayLookup::Conflict(sh) => return Ok(ReplayOutcome::Conflict(Some(sh))),
+            ReplayLookup::Miss => {}
+        }
+
+        let row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> =
+            self.with_conn(|conn| {
+                let mut stmt = conn.prepare_cached(SELECT_REPLAY_SQL)?;
+                stmt.query_row(params![key], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()
+            })
+            .map_err(|e| sqlite_err_to_py(py, e))?;
+
+        let Some((status, result, stored_hash, expires_at, args_json)) = row else {
+            return Ok(ReplayOutcome::Miss);
+        };
+        if status != "done" {
+            return Ok(ReplayOutcome::Miss);
+        }
+        if let Some(ref exp) = expires_at {
+            if exp.as_str() <= now_iso().as_str() {
+                return Ok(ReplayOutcome::Miss);
+            }
+        }
+        let template = match result {
+            None => py.None(),
+            Some(ref s) => parse_json_str(py, s)?.unbind(),
+        };
+        let compared_py = match args_json {
+            None => None,
+            Some(ref s) => Some(parse_json_str(py, s)?.unbind()),
+        };
+
+        let out_val = if unsafe { is_json_immutable(template.as_ptr()) } {
+            template.clone_ref(py)
+        } else {
+            let p = unsafe { clone_json_py(py, template.as_ptr())? };
+            unsafe { Bound::from_owned_ptr(py, p).unbind() }
+        };
+
+        if let Some(ref sh) = stored_hash {
+            self.cache.insert_done(
+                py,
+                key.to_owned(),
+                sh.clone(),
+                expires_at.as_deref(),
+                template,
+                compared_py,
+                None,
+            );
+        }
+
+        if stored_hash.as_deref() != Some(expected_hash) {
+            return Ok(ReplayOutcome::Conflict(stored_hash));
+        }
+        Ok(ReplayOutcome::Hit(out_val))
+    }
+
+    /// Fast replay check for intent tools: checks WAL-shm validated cache first,
+    /// returning both the cloned result and the pre-parsed `compared_args` dict.
+    #[inline]
+    pub fn replay_intent_done_fast(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        expected_hash: &str,
+    ) -> PyResult<IntentReplayOutcome> {
+        match self.cache.lookup_intent_done(py, key, expected_hash)? {
+            IntentReplayLookup::Hit(val, compared) => {
+                return Ok(IntentReplayOutcome::Hit(val, compared));
+            }
+            IntentReplayLookup::Conflict(sh) => return Ok(IntentReplayOutcome::Conflict(Some(sh))),
+            IntentReplayLookup::Miss => {}
+        }
+
+        let row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> =
+            self.with_conn(|conn| {
+                let mut stmt = conn.prepare_cached(SELECT_REPLAY_SQL)?;
+                stmt.query_row(params![key], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()
+            })
+            .map_err(|e| sqlite_err_to_py(py, e))?;
+
+        let Some((status, result, stored_hash, expires_at, args_json)) = row else {
+            return Ok(IntentReplayOutcome::Miss);
+        };
+        if status != "done" {
+            return Ok(IntentReplayOutcome::Miss);
+        }
+        if let Some(ref exp) = expires_at {
+            if exp.as_str() <= now_iso().as_str() {
+                return Ok(IntentReplayOutcome::Miss);
+            }
+        }
+        let template = match result {
+            None => py.None(),
+            Some(ref s) => parse_json_str(py, s)?.unbind(),
+        };
+        let compared_py = match args_json {
+            None => None,
+            Some(ref s) => Some(parse_json_str(py, s)?.unbind()),
+        };
+
+        let out_val = if unsafe { is_json_immutable(template.as_ptr()) } {
+            template.clone_ref(py)
+        } else {
+            let p = unsafe { clone_json_py(py, template.as_ptr())? };
+            unsafe { Bound::from_owned_ptr(py, p).unbind() }
+        };
+        let out_compared = compared_py.as_ref().map(|c| c.clone_ref(py));
+
+        if let Some(ref sh) = stored_hash {
+            self.cache.insert_done(
+                py,
+                key.to_owned(),
+                sh.clone(),
+                expires_at.as_deref(),
+                template,
+                compared_py,
+                None,
+            );
+        }
+
+        if stored_hash.as_deref() != Some(expected_hash) {
+            return Ok(IntentReplayOutcome::Conflict(stored_hash));
+        }
+        Ok(IntentReplayOutcome::Hit(out_val, out_compared))
+    }
+
+    /// Direct internal claim (without GIL detach overhead for single-call fast path).
+    #[inline]
+    pub fn claim_direct(
+        &self,
+        key: &str,
+        args_hash: Option<&str>,
+        args: Option<&str>,
+        now: Option<&str>,
+    ) -> rusqlite::Result<Option<String>> {
+        let ts = match now {
+            Some(s) => s.to_owned(),
+            None => now_iso(),
+        };
+        let epoch_before = self.cache.current_epoch_fast();
+        let inserted = self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(CLAIM_SQL)?;
+            let n = stmt.execute(params![key, args_hash, &ts, &ts, args])?;
+            Ok(n == 1)
+        })?;
+        if inserted {
+            self.cache.advance_after_non_destructive_write(epoch_before);
+            Ok(Some(ts))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Direct internal finish for a `DONE` record that also populates the replay cache.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_done_and_cache(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        token: &str,
+        args_hash: &str,
+        result_json: &str,
+        expires_at: Option<&str>,
+        template: Py<PyAny>,
+        compared_args: Option<Py<PyAny>>,
+    ) -> rusqlite::Result<bool> {
+        let ts = now_iso();
+        let epoch_before = self.cache.current_epoch_fast();
+        let changed = self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(FINISH_SQL)?;
+            let n = stmt.execute(params![
+                "done",
+                Some(result_json),
+                None::<&str>,
+                &ts,
+                expires_at,
+                key,
+                token
+            ])?;
+            Ok(n == 1)
+        })?;
+        if changed {
+            if self.is_memory {
+                self.cache.advance_after_non_destructive_write(epoch_before);
+            }
+            self.cache.insert_done(
+                py,
+                key.to_owned(),
+                args_hash.to_owned(),
+                expires_at,
+                template,
+                compared_args,
+                if self.is_memory { None } else { epoch_before },
+            );
+        }
+        Ok(changed)
+    }
+
+    /// Direct internal finish for non-DONE outcomes (`failed` / `unknown`).
+    #[inline]
+    pub fn finish_error_direct(
+        &self,
+        key: &str,
+        token: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        let ts = now_iso();
+        let epoch_before = self.cache.current_epoch_fast();
+        let changed = self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(FINISH_SQL)?;
+            let n = stmt.execute(params![
+                status,
+                None::<&str>,
+                error,
+                &ts,
+                None::<&str>,
+                key,
+                token
+            ])?;
+            Ok(n == 1)
+        })?;
+        if changed {
+            self.cache.invalidate_key(key, epoch_before);
+        }
+        Ok(changed)
     }
 }
 
@@ -349,9 +612,8 @@ impl NativeSQLiteStore {
             busy_timeout,
             is_memory,
             pool,
-            generation: AtomicU64::new(0),
+            cache: WalReplayCache::new(path, is_memory),
         };
-        // Pre-warm Python types cache
         let _ = py_types(py)?;
         store.setup().map_err(|e| sqlite_err_to_py(py, e))?;
         Ok(store)
@@ -368,7 +630,9 @@ impl NativeSQLiteStore {
     }
 
     fn close(&self) {
-        self.bump_gen();
+        // Drop -shm mmap FIRST so SQLite can cleanly unlink -shm/-wal when the
+        // last connection closes (especially important on Windows).
+        self.cache.close();
         match &self.pool {
             Pool::Memory(guard) => {
                 *guard.lock() = None;
@@ -392,6 +656,7 @@ impl NativeSQLiteStore {
             Some(s) => s.to_owned(),
             None => now_iso(),
         };
+        let epoch_before = self.cache.current_epoch_fast();
         let inserted = py
             .detach(|| {
                 self.with_conn(|conn| {
@@ -402,10 +667,89 @@ impl NativeSQLiteStore {
             })
             .map_err(|e| sqlite_err_to_py(py, e))?;
         if inserted {
-            self.bump_gen();
+            self.cache.advance_after_non_destructive_write(epoch_before);
             Ok(Some(ts))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Non-blocking claim for async fast path (`busy_timeout=0`).
+    /// Returns: `(0, None)` if key exists, `(1, token)` if claimed, `(2, None)` if DB busy.
+    #[pyo3(signature = (key, args_hash=None, args=None))]
+    fn try_claim_nowait<'py>(
+        &self,
+        py: Python<'py>,
+        key: &str,
+        args_hash: Option<&str>,
+        args: Option<&str>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let ts = now_iso();
+        let epoch_before = self.cache.current_epoch_fast();
+        let restore_ms = (self.busy_timeout * 1000.0) as i64;
+        let res = self.with_conn(|conn| {
+            let _ = conn.busy_timeout(Duration::ZERO);
+            let r = (|| {
+                let mut stmt = conn.prepare_cached(CLAIM_SQL)?;
+                let n = stmt.execute(params![key, args_hash, &ts, &ts, args])?;
+                Ok(n == 1)
+            })();
+            let _ = conn.busy_timeout(Duration::from_millis(restore_ms.max(0) as u64));
+            r
+        });
+        match res {
+            Ok(true) => {
+                self.cache.advance_after_non_destructive_write(epoch_before);
+                PyTuple::new(py, [1i32.into_pyobject(py)?.into_any(), ts.into_pyobject(py)?.into_any()])
+            }
+            Ok(false) => PyTuple::new(
+                py,
+                [0i32.into_pyobject(py)?.into_any(), py.None().into_bound(py)],
+            ),
+            Err(e) if is_locked_error(&e) => PyTuple::new(
+                py,
+                [2i32.into_pyobject(py)?.into_any(), py.None().into_bound(py)],
+            ),
+            Err(e) => Err(sqlite_err_to_py(py, e)),
+        }
+    }
+
+    /// Non-blocking finish for async fast path (`busy_timeout=0`).
+    /// Returns: `0` if token didn't match, `1` if updated, `2` if DB busy.
+    #[pyo3(signature = (key, token, status, result=None, error=None, expires_at=None))]
+    fn try_finish_nowait(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        token: &str,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        expires_at: Option<&str>,
+    ) -> PyResult<i32> {
+        let ts = now_iso();
+        let epoch_before = self.cache.current_epoch_fast();
+        let restore_ms = (self.busy_timeout * 1000.0) as i64;
+        let res = self.with_conn(|conn| {
+            let _ = conn.busy_timeout(Duration::ZERO);
+            let r = (|| {
+                let mut stmt = conn.prepare_cached(FINISH_SQL)?;
+                let n = stmt.execute(params![
+                    status, result, error, &ts, expires_at, key, token
+                ])?;
+                Ok(n == 1)
+            })();
+            let _ = conn.busy_timeout(Duration::from_millis(restore_ms.max(0) as u64));
+            r
+        });
+        match res {
+            Ok(true) => {
+                self.cache.invalidate_key(key, epoch_before);
+                Ok(1)
+            }
+            Ok(false) => Ok(0),
+            Err(e) if is_locked_error(&e) => Ok(2),
+            Err(e) => Err(sqlite_err_to_py(py, e)),
         }
     }
 
@@ -422,7 +766,7 @@ impl NativeSQLiteStore {
         }
     }
 
-    /// Fast single-call replay check for non-intent tools:
+    /// Fast single-call replay check for non-intent tools (uses WAL-shm cache first):
     /// Returns:
     /// - `(0, None)` if no row or row is not an unexpired DONE record
     /// - `(1, decoded_result)` if unexpired DONE and `args_hash` matches
@@ -433,47 +777,27 @@ impl NativeSQLiteStore {
         key: &str,
         expected_hash: &str,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let row: Option<(String, Option<String>, Option<String>, Option<String>)> = self
-            .with_conn(|conn| {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT status, result, args_hash, expires_at FROM effects WHERE key = ?1",
-                )?;
-                stmt.query_row(params![key], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
-                .optional()
-            })
-            .map_err(|e| sqlite_err_to_py(py, e))?;
-
-        let Some((status, result, stored_hash, expires_at)) = row else {
-            return PyTuple::new(py, [0i32.into_pyobject(py)?.into_any(), py.None().into_bound(py)]);
-        };
-        if status != "done" {
-            return PyTuple::new(py, [0i32.into_pyobject(py)?.into_any(), py.None().into_bound(py)]);
-        }
-        if let Some(exp) = expires_at {
-            if exp <= now_iso() {
-                return PyTuple::new(
-                    py,
-                    [0i32.into_pyobject(py)?.into_any(), py.None().into_bound(py)],
-                );
+        match self.replay_done_fast(py, key, expected_hash)? {
+            ReplayOutcome::Miss => PyTuple::new(
+                py,
+                [0i32.into_pyobject(py)?.into_any(), py.None().into_bound(py)],
+            ),
+            ReplayOutcome::Hit(val) => PyTuple::new(
+                py,
+                [1i32.into_pyobject(py)?.into_any(), val.into_bound(py)],
+            ),
+            ReplayOutcome::Conflict(sh) => {
+                let sh_obj = match sh {
+                    Some(s) => s.into_pyobject(py)?.into_any(),
+                    None => py.None().into_bound(py),
+                };
+                PyTuple::new(py, [2i32.into_pyobject(py)?.into_any(), sh_obj])
             }
         }
-        if stored_hash.as_deref() != Some(expected_hash) {
-            let sh = match stored_hash {
-                Some(s) => s.into_pyobject(py)?.into_any(),
-                None => py.None().into_bound(py),
-            };
-            return PyTuple::new(py, [2i32.into_pyobject(py)?.into_any(), sh]);
-        }
-        let decoded = match result {
-            None => py.None().into_bound(py),
-            Some(ref s) => parse_json_str(py, s)?,
-        };
-        PyTuple::new(py, [1i32.into_pyobject(py)?.into_any(), decoded])
     }
 
     #[pyo3(signature = (key, token, status, result=None, error=None, expires_at=None, now=None))]
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
         py: Python<'_>,
@@ -489,6 +813,7 @@ impl NativeSQLiteStore {
             Some(s) => s.to_owned(),
             None => now_iso(),
         };
+        let epoch_before = self.cache.current_epoch_fast();
         let changed = py
             .detach(|| {
                 self.with_conn(|conn| {
@@ -501,7 +826,7 @@ impl NativeSQLiteStore {
             })
             .map_err(|e| sqlite_err_to_py(py, e))?;
         if changed {
-            self.bump_gen();
+            self.cache.invalidate_key(key, epoch_before);
         }
         Ok(changed)
     }
@@ -521,6 +846,7 @@ impl NativeSQLiteStore {
         now: Option<&str>,
     ) -> PyResult<Option<String>> {
         let ts = next_token(prev_updated_at, now);
+        let epoch_before = self.cache.current_epoch_fast();
         let changed = py
             .detach(|| {
                 self.with_conn(|conn| {
@@ -540,7 +866,7 @@ impl NativeSQLiteStore {
             })
             .map_err(|e| sqlite_err_to_py(py, e))?;
         if changed {
-            self.bump_gen();
+            self.cache.invalidate_key(key, epoch_before);
             Ok(Some(ts))
         } else {
             Ok(None)
@@ -560,6 +886,7 @@ impl NativeSQLiteStore {
         now: Option<&str>,
     ) -> PyResult<Option<String>> {
         let ts = next_token(prev_updated_at, now);
+        let epoch_before = self.cache.current_epoch_fast();
         let changed = py
             .detach(|| {
                 self.with_conn(|conn| {
@@ -578,7 +905,7 @@ impl NativeSQLiteStore {
             })
             .map_err(|e| sqlite_err_to_py(py, e))?;
         if changed {
-            self.bump_gen();
+            self.cache.invalidate_key(key, epoch_before);
             Ok(Some(ts))
         } else {
             Ok(None)
@@ -656,7 +983,8 @@ impl NativeSQLiteStore {
         let count = py
             .detach(|| {
                 self.with_conn(|conn| {
-                    let mut sql = String::from("DELETE FROM effects WHERE updated_at < ? AND status IN (");
+                    let mut sql =
+                        String::from("DELETE FROM effects WHERE updated_at < ? AND status IN (");
                     let mut param_vals: Vec<rusqlite::types::Value> =
                         Vec::with_capacity(statuses.len() + 1);
                     param_vals.push(rusqlite::types::Value::Text(cutoff));
@@ -674,7 +1002,7 @@ impl NativeSQLiteStore {
             })
             .map_err(|e| sqlite_err_to_py(py, e))?;
         if count > 0 {
-            self.bump_gen();
+            self.cache.clear();
         }
         Ok(count)
     }
@@ -694,12 +1022,13 @@ impl NativeSQLiteStore {
             })
             .map_err(|e| sqlite_err_to_py(py, e))?;
         if count > 0 {
-            self.bump_gen();
+            self.cache.clear();
         }
         Ok(count)
     }
 
     fn delete(&self, py: Python<'_>, key: &str) -> PyResult<bool> {
+        let epoch_before = self.cache.current_epoch_fast();
         let deleted = py
             .detach(|| {
                 self.with_conn(|conn| {
@@ -710,7 +1039,7 @@ impl NativeSQLiteStore {
             })
             .map_err(|e| sqlite_err_to_py(py, e))?;
         if deleted {
-            self.bump_gen();
+            self.cache.invalidate_key(key, epoch_before);
         }
         Ok(deleted)
     }
