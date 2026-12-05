@@ -1393,7 +1393,6 @@ static mut FAST_TOOL_TYPE: ffi::PyTypeObject = unsafe {
     tp.tp_dealloc = Some(fast_tool_dealloc);
     tp.tp_vectorcall_offset = offset_of!(FastToolObject, vectorcall) as ffi::Py_ssize_t;
     tp.tp_call = Some(ffi::PyVectorcall_Call);
-    tp.tp_flags = ffi::Py_TPFLAGS_DEFAULT | ffi::Py_TPFLAGS_HAVE_VECTORCALL;
     tp.tp_getset = &raw mut FAST_TOOL_GETSET as *mut ffi::PyGetSetDef;
     tp.tp_descr_get = Some(fast_tool_descr_get);
     tp.tp_dictoffset = offset_of!(FastToolObject, dict) as ffi::Py_ssize_t;
@@ -1405,6 +1404,8 @@ static FAST_TOOL_READY: std::sync::Once = std::sync::Once::new();
 fn ensure_fast_tool_type() -> PyResult<*mut ffi::PyTypeObject> {
     let mut ok = true;
     FAST_TOOL_READY.call_once(|| unsafe {
+        FAST_TOOL_TYPE.tp_flags =
+            (ffi::Py_TPFLAGS_DEFAULT | ffi::Py_TPFLAGS_HAVE_VECTORCALL).into();
         if ffi::PyType_Ready(&raw mut FAST_TOOL_TYPE) < 0 {
             ok = false;
         }

@@ -4,10 +4,14 @@ Bug reports and pull requests are welcome. For anything bigger than a small fix,
 
 ## Setup
 
+The extension is built with maturin, so you need Python 3.10+ and a Rust toolchain (1.89 or newer, for example from [rustup](https://rustup.rs/)):
+
 ```
 python -m venv .venv
 .venv/bin/pip install -e '.[dev,postgres,stripe]'
 ```
+
+`pip install -e` builds the native extension. After changing Rust code, rebuild with `.venv/bin/maturin develop` (install `maturin` in the venv first).
 
 ## Checks
 
