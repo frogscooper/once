@@ -128,3 +128,23 @@ def test_make_key_and_args_hash_accept_non_dict_mappings() -> None:
     od = OrderedDict([("b", 2), ("a", 1)])
     assert make_key("t", od, "s") == make_key("t", {"a": 1, "b": 2}, "s")
     assert args_hash(od) == args_hash({"a": 1, "b": 2})
+
+
+def test_record_age_uses_consistent_clock() -> None:
+    from once import Record, Status
+    from once._native import now_iso
+
+    now = now_iso()
+    rec = Record("k", Status.PENDING, None, None, None, now, now)
+    assert rec.age() >= 0.0
+    # Non-UTC offset falls back cleanly to datetime.fromisoformat
+    old = Record(
+        "k",
+        Status.PENDING,
+        None,
+        None,
+        None,
+        "2000-01-01T00:00:00+02:00",
+        "2000-01-01T00:00:00+02:00",
+    )
+    assert old.age() > 0.0

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from ._native import NativeSQLiteStore, expiry_iso, now_iso
+from ._native import NativeSQLiteStore, age_seconds, expiry_iso, now_iso
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS effects (
@@ -65,8 +65,11 @@ class Record:
 
     def age(self) -> float:
         """Seconds since the record was last updated."""
+        sec = age_seconds(self.updated_at)
+        if sec is not None:
+            return sec
         updated = datetime.fromisoformat(self.updated_at)
-        return (datetime.now(timezone.utc) - updated).total_seconds()
+        return (datetime.now(_UTC) - updated).total_seconds()
 
     def expired(self) -> bool:
         """True for a done record whose ttl has run out."""
