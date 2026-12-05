@@ -15,3 +15,7 @@ coverage.xml
 htmlcov/
 site/
 .hypothesis/
+/target/
+*.so
+*.pyd
+

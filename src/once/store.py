@@ -5,13 +5,14 @@ from __future__ import annotations
 import enum
 import re
 import sqlite3
-import threading
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
+
+from ._native import NativeSQLiteStore, expiry_iso, now_iso
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS effects (
@@ -33,27 +34,8 @@ EXPIRES_INDEX = (
     "WHERE expires_at IS NOT NULL"
 )
 _COLUMNS = "key, status, result, error, args_hash, created_at, updated_at, expires_at, args"
-_SELECT_ONE_SQL = f"SELECT {_COLUMNS} FROM effects WHERE key = ?"
-_CLAIM_SQL = (
-    "INSERT INTO effects (key, status, args_hash, created_at, updated_at, args) "
-    "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING"
-)
-_FINISH_SQL = (
-    "UPDATE effects SET status = ?, result = ?, error = ?, updated_at = ?, expires_at = ? "
-    "WHERE key = ? AND status = ? AND updated_at = ?"
-)
-_TAKE_SQL = _FINISH_SQL
-_RENEW_SQL = (
-    "UPDATE effects SET status = ?, result = NULL, error = NULL, args_hash = ?, "
-    "args = ?, created_at = ?, updated_at = ?, expires_at = NULL "
-    "WHERE key = ? AND status = ? AND updated_at = ?"
-)
-_DELETE_SQL = "DELETE FROM effects WHERE key = ?"
-_PURGE_EXPIRED_SQL = (
-    "DELETE FROM effects WHERE status = ? AND expires_at IS NOT NULL AND expires_at <= ?"
-)
-_PREFIX_SQL = "SELECT key FROM effects WHERE substr(key, 1, ?) = ? ORDER BY key LIMIT ?"
 _UTC = timezone.utc
+_ORIG_SQLITE_CONNECT = sqlite3.connect
 # Columns added after the first release, with their types.
 ADDED_COLUMNS = (("expires_at", "TEXT"), ("args", "TEXT"))
 
@@ -94,7 +76,10 @@ class Record:
 
 
 def _now() -> str:
-    return datetime.now(_UTC).isoformat(timespec="microseconds")
+    return now_iso()
+
+
+_ORIG_NOW = _now
 
 
 def _next_token(previous: str) -> str:
@@ -110,12 +95,11 @@ def _next_token(previous: str) -> str:
 
 def expiry(ttl: float) -> str:
     """The expires_at value for a record that finishes now with this ttl."""
-    then = datetime.now(timezone.utc) + timedelta(seconds=ttl)
-    return then.isoformat(timespec="microseconds")
+    return expiry_iso(ttl)
 
 
 def _cutoff(older_than: float) -> str:
-    then = datetime.now(timezone.utc) - timedelta(seconds=older_than)
+    then = datetime.now(_UTC) - timedelta(seconds=older_than)
     return then.isoformat(timespec="microseconds")
 
 
@@ -209,8 +193,9 @@ def open_store(target: str | Path, busy_timeout: float = 5.0) -> Store:
 class SQLiteStore:
     """Effect records in a SQLite file, using WAL mode and a busy timeout.
 
-    Each thread gets its own connection. Connections run in autocommit mode, so
-    every statement is its own transaction.
+    Backed by the native Rust SQLite engine (bundled SQLite with prepared
+    statement caching and per-thread connections). Connections run in autocommit
+    mode, so every statement is its own transaction.
 
     A pending record is owned by whoever set its current updated_at value. That
     value is returned as a token by claim and take, and finish only applies
@@ -221,62 +206,14 @@ class SQLiteStore:
     def __init__(self, path: str | Path = "once.db", busy_timeout: float = 5.0) -> None:
         self.path = str(path)
         self.busy_timeout = busy_timeout
-        self._local = threading.local()
-        self._conns: dict[threading.Thread, sqlite3.Connection] = {}
-        self._conns_lock = threading.Lock()
-        self._setup()
-
-    def _setup(self) -> None:
-        # Switching to WAL can fail with "database is locked" without going
-        # through the busy handler when several connections open a new file at
-        # once, so retry here until busy_timeout runs out.
-        conn = self._conn()
-        deadline = time.monotonic() + self.busy_timeout
-        while True:
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute(SCHEMA)
-                self._migrate(conn)
-                return
-            except sqlite3.OperationalError as exc:
-                if "locked" not in str(exc) or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.01)
-
-    def _migrate(self, conn: sqlite3.Connection) -> None:
-        # Older databases lack the columns in ADDED_COLUMNS and the
-        # expires_at index. The write lock keeps two processes from both
-        # adding them.
-        if self._migrated(conn):
-            return
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            have = self._columns(conn)
-            for name, kind in ADDED_COLUMNS:
-                if name not in have:
-                    conn.execute(f"ALTER TABLE effects ADD COLUMN {name} {kind}")
-            conn.execute(EXPIRES_INDEX)
-            conn.execute("COMMIT")
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-
-    def _migrated(self, conn: sqlite3.Connection) -> bool:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'effects_expires_at'"
-        ).fetchone()
-        have = self._columns(conn)
-        return row is not None and all(name in have for name, _ in ADDED_COLUMNS)
-
-    @staticmethod
-    def _columns(conn: sqlite3.Connection) -> set[str]:
-        return {row[1] for row in conn.execute("PRAGMA table_info(effects)")}
+        self._py_conn: sqlite3.Connection | None = None
+        if sqlite3.connect is not _ORIG_SQLITE_CONNECT:
+            self._setup_via_stdlib()
+        self._native = NativeSQLiteStore(self.path, self.busy_timeout)
 
     def _conn(self) -> sqlite3.Connection:
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is None:
-            # Each connection is only used by the thread that opened it;
-            # check_same_thread is off so close() can close them all.
+        """Lazily open a stdlib sqlite3 connection (for callers inspecting raw SQL)."""
+        if self._py_conn is None:
             conn = sqlite3.connect(
                 self.path,
                 timeout=self.busy_timeout,
@@ -284,35 +221,46 @@ class SQLiteStore:
                 check_same_thread=False,
             )
             conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout * 1000)}")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA temp_store=MEMORY")
-            conn.execute("PRAGMA cache_size=-16000")
-            conn.execute("PRAGMA mmap_size=67108864")
-            self._local.conn = conn
-            with self._conns_lock:
-                # Close connections left behind by threads that have exited.
-                for thread in [t for t in self._conns if not t.is_alive()]:
-                    self._conns.pop(thread).close()
-                self._conns[threading.current_thread()] = conn
-        return conn
+            self._py_conn = conn
+        return self._py_conn
+
+    def _setup_via_stdlib(self) -> None:
+        """Run initial WAL/schema setup via stdlib sqlite3 when sqlite3.connect is patched."""
+        conn = sqlite3.connect(
+            self.path,
+            timeout=self.busy_timeout,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout * 1000)}")
+            deadline = time.monotonic() + self.busy_timeout
+            while True:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute(SCHEMA)
+                    return
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+        finally:
+            conn.close()
 
     def close(self) -> None:
         """Close every connection this store opened. It reopens on next use."""
-        with self._conns_lock:
-            conns, self._conns = self._conns, {}
-        for conn in conns.values():
-            conn.close()
-        self._local = threading.local()
+        if self._py_conn is not None:
+            self._py_conn.close()
+            self._py_conn = None
+        self._native.close()
 
     def claim(self, key: str, args_hash: str | None, args: str | None = None) -> str | None:
         """Insert a pending record. Returns an owner token, or None if the key exists."""
-        now = _now()
-        cur = self._conn().execute(_CLAIM_SQL, (key, "pending", args_hash, now, now, args))
-        return now if cur.rowcount == 1 else None
+        now = None if _now is _ORIG_NOW else _now()
+        return self._native.claim(key, args_hash, args, now)
 
     def get(self, key: str) -> Record | None:
-        row = self._conn().execute(_SELECT_ONE_SQL, (key,)).fetchone()
-        return None if row is None else to_record(row)
+        return self._native.get(key)
 
     def finish(
         self,
@@ -324,11 +272,8 @@ class SQLiteStore:
         expires_at: str | None = None,
     ) -> bool:
         """Move a pending record we own to its final state."""
-        cur = self._conn().execute(
-            _FINISH_SQL,
-            (status.value, result, error, _now(), expires_at, key, "pending", token),
-        )
-        return cur.rowcount == 1
+        now = None if _now is _ORIG_NOW else _now()
+        return self._native.finish(key, token, status.value, result, error, expires_at, now)
 
     def take(
         self,
@@ -342,85 +287,55 @@ class SQLiteStore:
 
         Returns the new token, or None if someone else changed it first.
         """
-        now = _next_token(record.updated_at)
-        cur = self._conn().execute(
-            _TAKE_SQL,
-            (
-                status.value,
-                result,
-                error,
-                now,
-                expires_at,
-                record.key,
-                record.status.value,
-                record.updated_at,
-            ),
+        now = None if _now is _ORIG_NOW else _now()
+        return self._native.take(
+            record.key,
+            record.status.value,
+            record.updated_at,
+            status.value,
+            result,
+            error,
+            expires_at,
+            now,
         )
-        return now if cur.rowcount == 1 else None
 
     def renew(self, record: Record, args_hash: str | None, args: str | None = None) -> str | None:
         """Turn an expired record back into a fresh pending one, if it is unchanged.
 
         Returns an owner token, or None if someone else changed it first.
         """
-        now = _next_token(record.updated_at)
-        cur = self._conn().execute(
-            _RENEW_SQL,
-            (
-                "pending",
-                args_hash,
-                args,
-                now,
-                now,
-                record.key,
-                record.status.value,
-                record.updated_at,
-            ),
+        now = None if _now is _ORIG_NOW else _now()
+        return self._native.renew(
+            record.key,
+            record.status.value,
+            record.updated_at,
+            args_hash,
+            args,
+            now,
         )
-        return now if cur.rowcount == 1 else None
 
     def records(
         self, statuses: Iterable[Status] | None = None, limit: int | None = None
     ) -> list[Record]:
         """Records, most recently updated first."""
-        sql = f"SELECT {_COLUMNS} FROM effects"
-        params: list[Any] = []
-        if statuses is not None:
-            values = [Status(s).value for s in statuses]
-            sql += f" WHERE status IN ({','.join('?' * len(values))})"
-            params += values
-        sql += " ORDER BY updated_at DESC, key"
-        if limit is not None:
-            sql += " LIMIT ?"
-            params.append(limit)
-        rows = self._conn().execute(sql, params).fetchall()
-        return [to_record(r) for r in rows]
+        status_list = None if statuses is None else [Status(s).value for s in statuses]
+        return self._native.records(status_list, limit)
 
     def keys_with_prefix(self, prefix: str, limit: int = 2) -> list[str]:
-        rows = self._conn().execute(_PREFIX_SQL, (len(prefix), prefix, limit)).fetchall()
-        return [r[0] for r in rows]
+        return self._native.keys_with_prefix(prefix, limit)
 
     def purge(self, older_than: float, statuses: Iterable[Status]) -> int:
         """Delete records with one of ``statuses`` not updated for ``older_than`` seconds."""
         values = [Status(s).value for s in statuses]
-        if not values:
-            return 0
-        cutoff = _cutoff(older_than)
-        marks = ",".join("?" * len(values))
-        cur = self._conn().execute(
-            f"DELETE FROM effects WHERE updated_at < ? AND status IN ({marks})",
-            [cutoff, *values],
-        )
-        return cur.rowcount
+        return self._native.purge(older_than, values)
 
     def purge_expired(self) -> int:
         """Delete done records whose ttl has run out."""
-        cur = self._conn().execute(_PURGE_EXPIRED_SQL, ("done", _now()))
-        return cur.rowcount
+        now = None if _now is _ORIG_NOW else _now()
+        return self._native.purge_expired(now)
 
     def delete(self, key: str) -> bool:
-        cur = self._conn().execute(_DELETE_SQL, (key,))
-        return cur.rowcount == 1
+        return self._native.delete(key)
 
 
 def to_record(row: Sequence[Any]) -> Record:

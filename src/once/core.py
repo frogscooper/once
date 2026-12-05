@@ -8,7 +8,6 @@ import enum
 import functools
 import hashlib
 import inspect
-import json
 import math
 import threading
 import time
@@ -21,11 +20,13 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar, cast, overload
 
+from ._native import fast_dumps as _native_dumps
+from ._native import fast_loads as _native_loads
 from ._otel import active_tracer, aspan, span
 from .exceptions import EffectFailed, EffectPending, EffectUnknown, KeyConflict, OnceError
 from .hooks import Event, Hook, Hooks, Kind, Outcome, acall_hook, call_sync_hook, logger
 from .intent import Intent
-from .key import canonical_json, key_and_hash_from_json
+from .key import canonical_json, key_and_hash_for_call
 from .store import Record, SQLiteStore, Status, Store, _now, expiry, open_store
 
 P = ParamSpec("P")
@@ -60,8 +61,7 @@ _active: ContextVar[tuple[tuple[int, str, list[bool]], ...]] = ContextVar("once_
 
 
 _sha256 = hashlib.sha256
-_DUMPS_ENCODE = json.JSONEncoder(allow_nan=False).encode
-_LOADS = json.loads
+_LOADS = _native_loads
 _NO_EXCLUDE: frozenset[str] = frozenset()
 
 
@@ -772,16 +772,15 @@ class Once:
                 scope_json = "null" if scope is None else canonical_json(scope)
                 key = _sha256(f'[{tjson},{{"key":{val_json}}},{scope_json}]'.encode()).hexdigest()
         else:
+            if key is None and scope is None:
+                scope = _current_scope.get()
+            tjson = tool_json if tool_json is not None else canonical_json(tool_name)
             try:
-                args_json = canonical_json(call_args)
+                key, h = key_and_hash_for_call(tjson, call_args, scope, key)
             except (TypeError, ValueError) as exc:
                 bad = next((name for name, v in call_args.items() if not _is_json(v)), None)
                 what = "arguments" if bad is None else f"argument {bad!r}"
                 raise TypeError(f"{what} to {tool_name!r} must be JSON serializable") from exc
-            if key is None and scope is None:
-                scope = _current_scope.get()
-            tjson = tool_json if tool_json is not None else canonical_json(tool_name)
-            key, h = key_and_hash_from_json(tjson, args_json, scope, key)
 
         if bound is not None:
             if plan.has_key_param:
@@ -815,7 +814,7 @@ class Once:
                 call.args_hash,
                 "the stored record has no arguments to compare with",
             )
-        differences = call.intent.differences(json.loads(record.args), call.compared)
+        differences = call.intent.differences(_LOADS(record.args), call.compared)
         if not differences:
             return None
         return KeyConflict(call.key, record.args_hash, call.args_hash, "; ".join(differences))
@@ -1056,16 +1055,25 @@ class Once:
         tr = active_tracer()
         read_first = plain_sqlite
         if plain_sqlite and self.hooks is None and tr is None:
-            record = self.store.get(key)
-            if (
-                record is not None
-                and record.status is Status.DONE
-                and (record.expires_at is None or record.expires_at > _now())
-            ):
-                conflict = self._conflict(call, record)
-                if conflict is not None:
-                    raise conflict
-                return _loads(record.result)
+            if call.intent is None:
+                kind, payload = cast(SQLiteStore, self.store)._native.try_replay_done(
+                    key, call.args_hash
+                )
+                if kind == 1:
+                    return payload
+                if kind == 2:
+                    raise KeyConflict(key, payload, call.args_hash)
+            else:
+                record = self.store.get(key)
+                if (
+                    record is not None
+                    and record.status is Status.DONE
+                    and (record.expires_at is None or record.expires_at > _now())
+                ):
+                    conflict = self._conflict(call, record)
+                    if conflict is not None:
+                        raise conflict
+                    return _loads(record.result)
             read_first = False
 
         finished = [False]
@@ -1299,16 +1307,25 @@ class Once:
         tr = active_tracer()
         read_first = plain_sqlite
         if plain_sqlite and self.hooks is None and tr is None:
-            record = self.store.get(key)
-            if (
-                record is not None
-                and record.status is Status.DONE
-                and (record.expires_at is None or record.expires_at > _now())
-            ):
-                conflict = self._conflict(call, record)
-                if conflict is not None:
-                    raise conflict
-                return _loads(record.result)
+            if call.intent is None:
+                kind, payload = cast(SQLiteStore, self.store)._native.try_replay_done(
+                    key, call.args_hash
+                )
+                if kind == 1:
+                    return payload
+                if kind == 2:
+                    raise KeyConflict(key, payload, call.args_hash)
+            else:
+                record = self.store.get(key)
+                if (
+                    record is not None
+                    and record.status is Status.DONE
+                    and (record.expires_at is None or record.expires_at > _now())
+                ):
+                    conflict = self._conflict(call, record)
+                    if conflict is not None:
+                        raise conflict
+                    return _loads(record.result)
             read_first = False
 
         finished = [False]
@@ -1681,14 +1698,11 @@ def _verified(outcome: Any, verify: Any, tool_name: str) -> str:
 
 
 def _dumps(value: Any) -> str:
-    try:
-        return _DUMPS_ENCODE(value)
-    except (TypeError, ValueError) as exc:
-        raise TypeError(str(exc)) from exc
+    return _native_dumps(value)
 
 
 def _loads(payload: str | None) -> Any:
-    return _LOADS(payload) if payload is not None else None
+    return _native_loads(payload)
 
 
 def _error_for(key: str, h: str, record: Record | None) -> Exception:
