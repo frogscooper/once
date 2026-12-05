@@ -33,6 +33,27 @@ EXPIRES_INDEX = (
     "WHERE expires_at IS NOT NULL"
 )
 _COLUMNS = "key, status, result, error, args_hash, created_at, updated_at, expires_at, args"
+_SELECT_ONE_SQL = f"SELECT {_COLUMNS} FROM effects WHERE key = ?"
+_CLAIM_SQL = (
+    "INSERT INTO effects (key, status, args_hash, created_at, updated_at, args) "
+    "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING"
+)
+_FINISH_SQL = (
+    "UPDATE effects SET status = ?, result = ?, error = ?, updated_at = ?, expires_at = ? "
+    "WHERE key = ? AND status = ? AND updated_at = ?"
+)
+_TAKE_SQL = _FINISH_SQL
+_RENEW_SQL = (
+    "UPDATE effects SET status = ?, result = NULL, error = NULL, args_hash = ?, "
+    "args = ?, created_at = ?, updated_at = ?, expires_at = NULL "
+    "WHERE key = ? AND status = ? AND updated_at = ?"
+)
+_DELETE_SQL = "DELETE FROM effects WHERE key = ?"
+_PURGE_EXPIRED_SQL = (
+    "DELETE FROM effects WHERE status = ? AND expires_at IS NOT NULL AND expires_at <= ?"
+)
+_PREFIX_SQL = "SELECT key FROM effects WHERE substr(key, 1, ?) = ? ORDER BY key LIMIT ?"
+_UTC = timezone.utc
 # Columns added after the first release, with their types.
 ADDED_COLUMNS = (("expires_at", "TEXT"), ("args", "TEXT"))
 
@@ -44,7 +65,10 @@ class Status(str, enum.Enum):
     UNKNOWN = "unknown"
 
 
-@dataclass(frozen=True)
+_STATUS_BY_VALUE: dict[str, Status] = {s.value: s for s in Status}
+
+
+@dataclass(frozen=True, slots=True)
 class Record:
     key: str
     status: Status
@@ -70,7 +94,7 @@ class Record:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return datetime.now(_UTC).isoformat(timespec="microseconds")
 
 
 def _next_token(previous: str) -> str:
@@ -260,6 +284,10 @@ class SQLiteStore:
                 check_same_thread=False,
             )
             conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout * 1000)}")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-16000")
+            conn.execute("PRAGMA mmap_size=67108864")
             self._local.conn = conn
             with self._conns_lock:
                 # Close connections left behind by threads that have exited.
@@ -279,17 +307,11 @@ class SQLiteStore:
     def claim(self, key: str, args_hash: str | None, args: str | None = None) -> str | None:
         """Insert a pending record. Returns an owner token, or None if the key exists."""
         now = _now()
-        cur = self._conn().execute(
-            "INSERT INTO effects (key, status, args_hash, created_at, updated_at, args) "
-            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING",
-            (key, Status.PENDING.value, args_hash, now, now, args),
-        )
+        cur = self._conn().execute(_CLAIM_SQL, (key, "pending", args_hash, now, now, args))
         return now if cur.rowcount == 1 else None
 
     def get(self, key: str) -> Record | None:
-        row = (
-            self._conn().execute(f"SELECT {_COLUMNS} FROM effects WHERE key = ?", (key,)).fetchone()
-        )
+        row = self._conn().execute(_SELECT_ONE_SQL, (key,)).fetchone()
         return None if row is None else to_record(row)
 
     def finish(
@@ -303,9 +325,8 @@ class SQLiteStore:
     ) -> bool:
         """Move a pending record we own to its final state."""
         cur = self._conn().execute(
-            "UPDATE effects SET status = ?, result = ?, error = ?, updated_at = ?, expires_at = ? "
-            "WHERE key = ? AND status = ? AND updated_at = ?",
-            (status.value, result, error, _now(), expires_at, key, Status.PENDING.value, token),
+            _FINISH_SQL,
+            (status.value, result, error, _now(), expires_at, key, "pending", token),
         )
         return cur.rowcount == 1
 
@@ -323,8 +344,7 @@ class SQLiteStore:
         """
         now = _next_token(record.updated_at)
         cur = self._conn().execute(
-            "UPDATE effects SET status = ?, result = ?, error = ?, updated_at = ?, expires_at = ? "
-            "WHERE key = ? AND status = ? AND updated_at = ?",
+            _TAKE_SQL,
             (
                 status.value,
                 result,
@@ -345,11 +365,9 @@ class SQLiteStore:
         """
         now = _next_token(record.updated_at)
         cur = self._conn().execute(
-            "UPDATE effects SET status = ?, result = NULL, error = NULL, args_hash = ?, "
-            "args = ?, created_at = ?, updated_at = ?, expires_at = NULL "
-            "WHERE key = ? AND status = ? AND updated_at = ?",
+            _RENEW_SQL,
             (
-                Status.PENDING.value,
+                "pending",
                 args_hash,
                 args,
                 now,
@@ -379,14 +397,7 @@ class SQLiteStore:
         return [to_record(r) for r in rows]
 
     def keys_with_prefix(self, prefix: str, limit: int = 2) -> list[str]:
-        rows = (
-            self._conn()
-            .execute(
-                "SELECT key FROM effects WHERE substr(key, 1, ?) = ? ORDER BY key LIMIT ?",
-                (len(prefix), prefix, limit),
-            )
-            .fetchall()
-        )
+        rows = self._conn().execute(_PREFIX_SQL, (len(prefix), prefix, limit)).fetchall()
         return [r[0] for r in rows]
 
     def purge(self, older_than: float, statuses: Iterable[Status]) -> int:
@@ -404,16 +415,23 @@ class SQLiteStore:
 
     def purge_expired(self) -> int:
         """Delete done records whose ttl has run out."""
-        cur = self._conn().execute(
-            "DELETE FROM effects WHERE status = ? AND expires_at IS NOT NULL AND expires_at <= ?",
-            (Status.DONE.value, _now()),
-        )
+        cur = self._conn().execute(_PURGE_EXPIRED_SQL, ("done", _now()))
         return cur.rowcount
 
     def delete(self, key: str) -> bool:
-        cur = self._conn().execute("DELETE FROM effects WHERE key = ?", (key,))
+        cur = self._conn().execute(_DELETE_SQL, (key,))
         return cur.rowcount == 1
 
 
 def to_record(row: Sequence[Any]) -> Record:
-    return Record(row[0], Status(row[1]), row[2], row[3], row[4], row[5], row[6], row[7], row[8])
+    return Record(
+        row[0],
+        _STATUS_BY_VALUE[row[1]],
+        row[2],
+        row[3],
+        row[4],
+        row[5],
+        row[6],
+        row[7],
+        row[8],
+    )
