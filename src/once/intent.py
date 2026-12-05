@@ -46,7 +46,12 @@ class Matcher:
         return type(self).__name__
 
 
+_EXACT_PRIMITIVES = (str, int, bool, type(None))
+
+
 def _same(a: Any, b: Any) -> bool:
+    if type(a) is type(b) and isinstance(a, _EXACT_PRIMITIVES):
+        return bool(a == b)
     try:
         return canonical_json(a) == canonical_json(b)
     except (TypeError, ValueError):
@@ -165,6 +170,15 @@ class Intent:
 
     def identity(self, args: Mapping[str, Any]) -> dict[str, Any]:
         """The normalized id fields."""
+        out, _ = self._identity_and_json(args)
+        return out
+
+    def identity_json(self, args: Mapping[str, Any]) -> str:
+        """Canonical JSON of the normalized id fields."""
+        _, encoded = self._identity_and_json(args)
+        return encoded
+
+    def _identity_and_json(self, args: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
         out: dict[str, Any] = {}
         for name, normalize in self.id.items():
             try:
@@ -177,12 +191,12 @@ class Intent:
                 raise ValueError(f"intent {self.name!r}: id field {name!r} is None")
             out[name] = value
         try:
-            canonical_json(out)
+            encoded = canonical_json(out)
         except (TypeError, ValueError) as exc:
             raise TypeError(
                 f"intent {self.name!r}: id fields must be JSON after normalizing"
             ) from exc
-        return out
+        return out, encoded
 
     def compared(self, args: Mapping[str, Any]) -> dict[str, Any]:
         """The fields stored with the record and checked on a replay."""

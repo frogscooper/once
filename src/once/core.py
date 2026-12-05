@@ -6,25 +6,27 @@ import asyncio
 import contextvars
 import enum
 import functools
+import hashlib
 import inspect
 import json
 import math
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+import weakref
+from collections.abc import Callable, Collection, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar, cast, overload
 
-from ._otel import aspan, span
+from ._otel import active_tracer, aspan, span
 from .exceptions import EffectFailed, EffectPending, EffectUnknown, KeyConflict, OnceError
 from .hooks import Event, Hook, Hooks, Kind, Outcome, acall_hook, call_sync_hook, logger
 from .intent import Intent
-from .key import args_hash, canonical_json, make_key
-from .store import Record, Status, Store, expiry, open_store
+from .key import canonical_json, key_and_hash_from_json
+from .store import Record, SQLiteStore, Status, Store, _now, expiry, open_store
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -52,11 +54,158 @@ def current_scope() -> str | None:
     return _current_scope.get()
 
 
-# The keys this context is running right now, as (Once id, key, finished).
+# The keys this context is running right now, as (Once id, key, [finished]).
 # A call for one of them from inside its own fn would wait on itself.
-_active: ContextVar[tuple[tuple[int, str, threading.Event], ...]] = ContextVar(
-    "once_active", default=()
-)
+_active: ContextVar[tuple[tuple[int, str, list[bool]], ...]] = ContextVar("once_active", default=())
+
+
+_sha256 = hashlib.sha256
+_DUMPS_ENCODE = json.JSONEncoder(allow_nan=False).encode
+_LOADS = json.loads
+_NO_EXCLUDE: frozenset[str] = frozenset()
+
+
+class _SigPlan:
+    """Pre-analyzed function signature for fast repeated argument binding."""
+
+    __slots__ = (
+        "all_names",
+        "defaults",
+        "has_key_param",
+        "n_pos",
+        "pos_names",
+        "required_count",
+        "sig",
+        "simple",
+        "valid_kw",
+    )
+
+    def __init__(self, func: Callable[..., Any]) -> None:
+        sig = inspect.signature(func)
+        self.sig = sig
+        params = list(sig.parameters.values())
+        self.has_key_param = KEY_PARAM in sig.parameters
+        simple = True
+        pos_names: list[str] = []
+        all_names: list[str] = []
+        defaults: dict[str, Any] = {}
+        empty = inspect.Parameter.empty
+        for p in params:
+            kind = p.kind
+            if kind is inspect.Parameter.POSITIONAL_OR_KEYWORD:
+                pos_names.append(p.name)
+                all_names.append(p.name)
+            elif kind is inspect.Parameter.KEYWORD_ONLY:
+                all_names.append(p.name)
+            else:
+                simple = False
+            if p.default is not empty:
+                defaults[p.name] = p.default
+        self.simple = simple
+        self.pos_names = tuple(pos_names)
+        self.n_pos = len(pos_names)
+        self.all_names = tuple(all_names)
+        self.valid_kw = frozenset(all_names)
+        self.defaults = defaults
+        self.required_count = len(all_names) - len(defaults)
+
+    def bind(
+        self,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        exclude: frozenset[str],
+    ) -> tuple[dict[str, Any], Any, inspect.BoundArguments | None]:
+        """Bind args/kwargs, returning (call_args, explicit_key, bound_if_needed).
+
+        When ``simple`` is True and ``has_key_param`` is False, avoids constructing
+        ``inspect.BoundArguments`` completely (returns ``None`` for the third item).
+        Falls back to ``self.sig.bind`` on any signature mismatch for exact errors.
+        """
+        if self.simple:
+            n_args = len(args)
+            if n_args <= self.n_pos:
+                pos_names = self.pos_names
+                if not kwargs:
+                    if n_args == len(self.all_names):
+                        # Fast path: every parameter supplied positionally, no defaults needed.
+                        bound_map: dict[str, Any] = dict(zip(pos_names, args, strict=False))
+                    else:
+                        bound_map = dict(zip(pos_names, args, strict=False))
+                        defaults = self.defaults
+                        ok = True
+                        for name in self.all_names[n_args:]:
+                            if name in defaults:
+                                bound_map[name] = defaults[name]
+                            else:
+                                ok = False
+                                break
+                        if not ok:
+                            return self._bind_slow(args, kwargs, exclude)
+                else:
+                    bound_map = dict(zip(pos_names, args, strict=False))
+                    valid_kw = self.valid_kw
+                    ok = True
+                    for k, v in kwargs.items():
+                        if k in valid_kw and k not in bound_map:
+                            bound_map[k] = v
+                        else:
+                            ok = False
+                            break
+                    if not ok:
+                        return self._bind_slow(args, kwargs, exclude)
+                    if len(bound_map) < len(self.all_names):
+                        defaults = self.defaults
+                        for name in self.all_names:
+                            if name not in bound_map:
+                                if name in defaults:
+                                    bound_map[name] = defaults[name]
+                                else:
+                                    return self._bind_slow(args, kwargs, exclude)
+
+                explicit = bound_map.pop(KEY_PARAM, None) if self.has_key_param else None
+                if exclude:
+                    call_args = {k: v for k, v in bound_map.items() if k not in exclude}
+                else:
+                    call_args = bound_map
+                if self.has_key_param:
+                    bound = inspect.BoundArguments(self.sig, bound_map)
+                    return call_args, explicit, bound
+                return call_args, explicit, None
+        return self._bind_slow(args, kwargs, exclude)
+
+    def _bind_slow(
+        self,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        exclude: frozenset[str],
+    ) -> tuple[dict[str, Any], Any, inspect.BoundArguments]:
+        bound = self.sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        explicit = bound.arguments.pop(KEY_PARAM, None)
+        if exclude:
+            call_args = {k: v for k, v in bound.arguments.items() if k not in exclude}
+        else:
+            call_args = dict(bound.arguments)
+        return call_args, explicit, bound
+
+
+_SIG_CACHE: weakref.WeakKeyDictionary[Any, _SigPlan] = weakref.WeakKeyDictionary()
+_SIG_LOCK = threading.Lock()
+
+
+def _get_sig_plan(func: Callable[..., Any]) -> _SigPlan:
+    try:
+        plan = _SIG_CACHE.get(func)
+    except TypeError:
+        return _SigPlan(func)
+    if plan is None:
+        plan = _SigPlan(func)
+        with _SIG_LOCK:
+            _SIG_CACHE[func] = plan
+    return plan
+
+
+_VERIFY_STORED_CACHE: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictionary()
 
 
 class _NotHappened(enum.Enum):
@@ -77,16 +226,19 @@ class _TimedOut(Exception):
     pass
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _InFlight:
     """A call this process is running right now."""
 
     done: threading.Event
     thread: int
     is_async: bool
+    waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = field(
+        default_factory=list
+    )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Call:
     key: str
     tool_name: str
@@ -99,7 +251,7 @@ class _Call:
     compared: dict[str, Any] | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class _Trace:
     """What one execute did, for hooks and spans."""
 
@@ -343,7 +495,8 @@ class Once:
 
         def decorate(func: Callable[P, R]) -> Callable[P, R]:
             tool_name = name or func.__name__
-            params = inspect.signature(func).parameters
+            plan = _get_sig_plan(func)
+            params = plan.sig.parameters
             unknown = skip - set(params)
             if unknown:
                 names = ", ".join(repr(n) for n in sorted(unknown))
@@ -351,13 +504,26 @@ class Once:
             if intent is not None:
                 intent.check(params, skip)
             marker = (func, tool_name, verify, skip, seconds, key, intent)
+            tool_json = canonical_json(tool_name)
+            intent_tag_json = canonical_json(intent.tag) if intent is not None else None
 
             if inspect.iscoroutinefunction(func):
 
                 @functools.wraps(func)
                 async def awrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
                     call = self._prepare(
-                        func, tool_name, args, kwargs, None, None, skip, key, intent
+                        func,
+                        tool_name,
+                        args,
+                        kwargs,
+                        None,
+                        None,
+                        skip,
+                        key,
+                        intent,
+                        plan=plan,
+                        tool_json=tool_json,
+                        intent_tag_json=intent_tag_json,
                     )
                     return await self._arun(call, True, timeout, verify, self._pick(seconds))
 
@@ -366,7 +532,20 @@ class Once:
 
             @functools.wraps(func)
             def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-                call = self._prepare(func, tool_name, args, kwargs, None, None, skip, key, intent)
+                call = self._prepare(
+                    func,
+                    tool_name,
+                    args,
+                    kwargs,
+                    None,
+                    None,
+                    skip,
+                    key,
+                    intent,
+                    plan=plan,
+                    tool_json=tool_json,
+                    intent_tag_json=intent_tag_json,
+                )
                 result: R = self._run(call, timeout, verify, self._pick(seconds))
                 return result
 
@@ -518,6 +697,14 @@ class Once:
     def _pick(self, ttl: float | None) -> float | None:
         return self.ttl if ttl is None else ttl
 
+    def _is_plain_sqlite(self) -> bool:
+        """True when self.store is an un-monkeypatched SQLiteStore."""
+        store = self.store
+        if type(store) is not SQLiteStore:
+            return False
+        d = store.__dict__
+        return "claim" not in d and "get" not in d and "finish" not in d
+
     def _prepare(
         self,
         func: Callable[..., Any],
@@ -526,21 +713,23 @@ class Once:
         kwargs: dict[str, Any],
         key: str | None,
         scope: str | None,
-        exclude: frozenset[str] = frozenset(),
+        exclude: frozenset[str] = _NO_EXCLUDE,
         key_fn: KeyFn | None = None,
         intent: Intent | None = None,
+        *,
+        plan: _SigPlan | None = None,
+        tool_json: str | None = None,
+        intent_tag_json: str | None = None,
     ) -> _Call:
-        sig = inspect.signature(func)
-        bound = sig.bind(*args, **kwargs)
-        bound.apply_defaults()
-        explicit = bound.arguments.pop(KEY_PARAM, None)
+        if plan is None:
+            plan = _get_sig_plan(func)
+        call_args, explicit, bound = plan.bind(args, kwargs, exclude)
         if explicit == "":  # often a default; same as None, so compute the key
             explicit = None
         if explicit is not None and not isinstance(explicit, str):
             raise TypeError(
                 f"{KEY_PARAM} for {tool_name!r} must be a str, not {type(explicit).__name__}"
             )
-        call_args = {k: v for k, v in bound.arguments.items() if k not in exclude}
         if key is None:
             key = explicit
         stored: str | None = None
@@ -548,7 +737,7 @@ class Once:
         if intent is not None:
             # The id fields pick the record; the compared fields are stored
             # with it and checked against the matchers on a replay.
-            ident = intent.identity(call_args)
+            ident_json = intent.identity_json(call_args)
             fields = intent.compared(call_args)
             try:
                 stored = canonical_json(fields)
@@ -558,39 +747,58 @@ class Once:
                 raise TypeError(
                     f"{what} to {tool_name!r} must be JSON serializable, or ignored by the intent"
                 ) from exc
-            compared = json.loads(stored)
+            compared = _LOADS(stored)
+            tag_json = (
+                intent_tag_json if intent_tag_json is not None else canonical_json(intent.tag)
+            )
+            h = _sha256(f'{{"id":{ident_json},"intent":{tag_json}}}'.encode()).hexdigest()
             if key is None:
                 if scope is None:
                     scope = _current_scope.get()
-                key = make_key(intent.tag, {"id": ident}, scope)
-            h = args_hash({"intent": intent.tag, "id": ident})
+                scope_json = "null" if scope is None else canonical_json(scope)
+                key = _sha256(
+                    f'[{tag_json},{{"id":{ident_json}}},{scope_json}]'.encode()
+                ).hexdigest()
         elif key_fn is not None:
             # The identity comes from key_fn, so only its value is hashed and
             # the other arguments may differ (or not be JSON) on a replay. A
             # key from the caller still names the record.
-            value = _identity(key_fn, call_args, tool_name)
+            val_json = _identity_json(key_fn, call_args, tool_name)
+            tjson = tool_json if tool_json is not None else canonical_json(tool_name)
+            h = _sha256(f'{{"key":{val_json},"tool":{tjson}}}'.encode()).hexdigest()
             if key is None:
                 if scope is None:
                     scope = _current_scope.get()
-                key = make_key(tool_name, {"key": value}, scope)
-            h = args_hash({"tool": tool_name, "key": value})
+                scope_json = "null" if scope is None else canonical_json(scope)
+                key = _sha256(f'[{tjson},{{"key":{val_json}}},{scope_json}]'.encode()).hexdigest()
         else:
             try:
-                canonical_json(call_args)
+                args_json = canonical_json(call_args)
             except (TypeError, ValueError) as exc:
                 bad = next((name for name, v in call_args.items() if not _is_json(v)), None)
                 what = "arguments" if bad is None else f"argument {bad!r}"
                 raise TypeError(f"{what} to {tool_name!r} must be JSON serializable") from exc
-            if key is None:
-                if scope is None:
-                    scope = _current_scope.get()
-                key = make_key(tool_name, call_args, scope)
-            h = args_hash({"tool": tool_name, "args": call_args})
-        if KEY_PARAM in sig.parameters:
-            bound.arguments[KEY_PARAM] = key
+            if key is None and scope is None:
+                scope = _current_scope.get()
+            tjson = tool_json if tool_json is not None else canonical_json(tool_name)
+            key, h = key_and_hash_from_json(tjson, args_json, scope, key)
 
-        def invoke() -> Any:
-            return func(*bound.args, **bound.kwargs)
+        if bound is not None:
+            if plan.has_key_param:
+                bound.arguments[KEY_PARAM] = key
+
+            def invoke() -> Any:
+                return func(*bound.args, **bound.kwargs)
+        elif kwargs:
+
+            def invoke() -> Any:
+                return func(*args, **kwargs)
+        elif args:
+
+            def invoke() -> Any:
+                return func(*args)
+        else:
+            invoke = func
 
         return _Call(key, tool_name, h, call_args, invoke, intent, stored, compared)
 
@@ -680,6 +888,9 @@ class Once:
             entry = self._inflight.pop(key, None)
         if entry is not None:
             entry.done.set()
+            for loop, fut in entry.waiters:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(_resolve_future, fut)
 
     def _finish(
         self,
@@ -796,49 +1007,107 @@ class Once:
         if record is not None:
             trace.status = record.status
 
-    @contextmanager
-    def _no_reentry(self, key: str) -> Iterator[None]:
-        """Raise if this context is already running ``key`` on this instance."""
+    def _check_reentry(self, key: str) -> tuple[tuple[tuple[int, str, list[bool]], ...], int]:
         running = _active.get()
-        for owner, active_key, finished in running:
-            if owner == id(self) and active_key == key and not finished.is_set():
-                raise OnceError(
-                    f"{key!r} was called again from inside its own call, which would wait"
-                    " on itself forever; use a different key for the inner call"
-                )
-        finished = threading.Event()
-        reset = _active.set((*running, (id(self), key, finished)))
-        try:
-            yield
-        finally:
-            finished.set()
-            _active.reset(reset)
+        self_id = id(self)
+        if running:
+            for owner, active_key, finished in running:
+                if owner == self_id and active_key == key and not finished[0]:
+                    raise OnceError(
+                        f"{key!r} was called again from inside its own call, which would wait"
+                        " on itself forever; use a different key for the inner call"
+                    )
+        return running, self_id
 
     # sync path
 
-    @contextmanager
-    def _key_lock(self, key: str) -> Iterator[None]:
+    def _acquire_key_lock(self, key: str) -> threading.Lock:
         with self._locks_guard:
-            lock, count = self._locks.get(key, (threading.Lock(), 0))
-            self._locks[key] = (lock, count + 1)
+            entry = self._locks.get(key)
+            if entry is None:
+                lock = threading.Lock()
+                self._locks[key] = (lock, 1)
+            else:
+                lock, count = entry
+                self._locks[key] = (lock, count + 1)
+        lock.acquire()
+        return lock
+
+    def _release_key_lock(self, key: str, lock: threading.Lock) -> None:
         try:
-            with lock:
-                yield
+            lock.release()
         finally:
             with self._locks_guard:
-                lock, count = self._locks[key]
+                cur_lock, count = self._locks[key]
                 if count <= 1:
                     del self._locks[key]
                 else:
-                    self._locks[key] = (lock, count - 1)
+                    self._locks[key] = (cur_lock, count - 1)
 
     def _run(
         self, call: _Call, timeout: float | None, verify: Verifier | None, ttl: float | None
     ) -> Any:
+        key = call.key
+        running, self_id = self._check_reentry(key)
+
+        # Fast-path read-only replay for un-monkeypatched SQLiteStore:
+        # avoids acquiring _key_lock, _inflight_guard, and SQLite write lock.
+        plain_sqlite = self._is_plain_sqlite()
+        tr = active_tracer()
+        read_first = plain_sqlite
+        if plain_sqlite and self.hooks is None and tr is None:
+            record = self.store.get(key)
+            if (
+                record is not None
+                and record.status is Status.DONE
+                and (record.expires_at is None or record.expires_at > _now())
+            ):
+                conflict = self._conflict(call, record)
+                if conflict is not None:
+                    raise conflict
+                return _loads(record.result)
+            read_first = False
+
+        finished = [False]
+        reset = _active.set((*running, (self_id, key, finished)))
+        try:
+            trace = _Trace(key, call.tool_name)
+            if tr is None:
+                return self._run_locked(call, trace, timeout, verify, ttl, read_first)
+            with span(trace):
+                return self._run_locked(call, trace, timeout, verify, ttl, read_first)
+        finally:
+            finished[0] = True
+            _active.reset(reset)
+
+    def _run_locked(
+        self,
+        call: _Call,
+        trace: _Trace,
+        timeout: float | None,
+        verify: Verifier | None,
+        ttl: float | None,
+        plain_sqlite: bool,
+    ) -> Any:
         key, h = call.key, call.args_hash
-        trace = _Trace(key, call.tool_name)
-        with self._no_reentry(key), span(trace), self._key_lock(key):
+        lock = self._acquire_key_lock(key)
+        try:
             record: Record | None = None
+            if plain_sqlite:
+                record = self.store.get(key)
+                if (
+                    record is not None
+                    and record.status is Status.DONE
+                    and (record.expires_at is None or record.expires_at > _now())
+                ):
+                    conflict = self._conflict(call, record)
+                    if conflict is not None:
+                        trace.outcome = "conflict"
+                        raise conflict
+                    trace.outcome = "replayed"
+                    trace.status = Status.DONE
+                    self._emit("replay", trace, record)
+                    return _loads(record.result)
             for _ in range(_MAX_ROUNDS):
                 token, local = self._claim(key, h, call.stored)
                 if token is not None:
@@ -886,10 +1155,14 @@ class Once:
                     return _loads(payload)
             self._settled(trace, record)
             raise _error_for(key, h, record)
+        finally:
+            self._release_key_lock(key, lock)
 
     def _read_settled(self, trace: _Trace) -> Record | None:
         """Read the record, waiting up to self.wait while it is pending."""
         record = self.store.get(trace.key)
+        if record is None or record.status is not Status.PENDING or self.wait <= 0:
+            return record
         deadline = time.monotonic() + self.wait
         while (
             record is not None and record.status is Status.PENDING and time.monotonic() < deadline
@@ -965,22 +1238,48 @@ class Once:
     # threads, loops, processes) is coordinated through the store claim, the
     # same way separate processes are. Store calls run in worker threads.
 
-    @asynccontextmanager
-    async def _key_alock(self, key: str) -> AsyncIterator[None]:
+    async def _acquire_key_alock(self, key: str) -> tuple[tuple[int, str], asyncio.Lock]:
         slot = (id(asyncio.get_running_loop()), key)
         with self._locks_guard:
-            lock, count = self._alocks.get(slot, (asyncio.Lock(), 0))
-            self._alocks[slot] = (lock, count + 1)
+            entry = self._alocks.get(slot)
+            if entry is None:
+                lock = asyncio.Lock()
+                self._alocks[slot] = (lock, 1)
+            else:
+                lock, count = entry
+                self._alocks[slot] = (lock, count + 1)
         try:
-            async with lock:
-                yield
+            await lock.acquire()
+        except BaseException:
+            self._drop_key_alock(slot)
+            raise
+        return slot, lock
+
+    def _drop_key_alock(self, slot: tuple[int, str]) -> None:
+        with self._locks_guard:
+            cur_lock, count = self._alocks[slot]
+            if count <= 1:
+                del self._alocks[slot]
+            else:
+                self._alocks[slot] = (cur_lock, count - 1)
+
+    def _release_key_alock(self, slot: tuple[int, str], lock: asyncio.Lock) -> None:
+        try:
+            lock.release()
         finally:
-            with self._locks_guard:
-                lock, count = self._alocks[slot]
-                if count <= 1:
-                    del self._alocks[slot]
-                else:
-                    self._alocks[slot] = (lock, count - 1)
+            self._drop_key_alock(slot)
+
+    async def _await_inflight(self, local: _InFlight) -> None:
+        """Wait for an in-process owner without blocking the event loop."""
+        if local.done.is_set():
+            return
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        with self._inflight_guard:
+            if local.done.is_set():
+                return
+            local.waiters.append((loop, fut))
+        await fut
 
     async def _arun(
         self,
@@ -990,9 +1289,43 @@ class Once:
         verify: Verifier | None,
         ttl: float | None,
     ) -> Any:
-        trace = _Trace(call.key, call.tool_name)
-        with self._no_reentry(call.key):
-            return await self._arun_guarded(call, is_async, timeout, verify, ttl, trace)
+        key = call.key
+        running, self_id = self._check_reentry(key)
+
+        # Fast-path read-only replay for un-monkeypatched SQLiteStore in WAL mode:
+        # WAL readers never block writers, so reading a settled DONE row directly
+        # avoids two asyncio.to_thread roundtrips and asyncio.Lock allocation.
+        plain_sqlite = self._is_plain_sqlite()
+        tr = active_tracer()
+        read_first = plain_sqlite
+        if plain_sqlite and self.hooks is None and tr is None:
+            record = self.store.get(key)
+            if (
+                record is not None
+                and record.status is Status.DONE
+                and (record.expires_at is None or record.expires_at > _now())
+            ):
+                conflict = self._conflict(call, record)
+                if conflict is not None:
+                    raise conflict
+                return _loads(record.result)
+            read_first = False
+
+        finished = [False]
+        reset = _active.set((*running, (self_id, key, finished)))
+        try:
+            trace = _Trace(key, call.tool_name)
+            if tr is None:
+                return await self._arun_guarded(
+                    call, is_async, timeout, verify, ttl, trace, read_first
+                )
+            async with aspan(trace):
+                return await self._arun_guarded(
+                    call, is_async, timeout, verify, ttl, trace, read_first
+                )
+        finally:
+            finished[0] = True
+            _active.reset(reset)
 
     async def _arun_guarded(
         self,
@@ -1002,18 +1335,34 @@ class Once:
         verify: Verifier | None,
         ttl: float | None,
         trace: _Trace,
+        plain_sqlite: bool = False,
     ) -> Any:
         key, h = call.key, call.args_hash
         loop_thread = threading.get_ident()
-        async with aspan(trace), self._key_alock(key):
+        slot, lock = await self._acquire_key_alock(key)
+        try:
             record: Record | None = None
+            if plain_sqlite:
+                record = self.store.get(key)
+                if (
+                    record is not None
+                    and record.status is Status.DONE
+                    and (record.expires_at is None or record.expires_at > _now())
+                ):
+                    conflict = self._conflict(call, record)
+                    if conflict is not None:
+                        trace.outcome = "conflict"
+                        raise conflict
+                    trace.outcome = "replayed"
+                    trace.status = Status.DONE
+                    await self._aemit("replay", trace, record)
+                    return _loads(record.result)
             for _ in range(_MAX_ROUNDS):
                 token, local = await self._astep(key, self._claim, key, h, call.stored, loop_thread)
                 if token is not None:
                     return await self._arun_owned(trace, token, call.invoke, is_async, timeout, ttl)
                 if local is not None:
-                    while not local.done.is_set():
-                        await asyncio.sleep(self.poll_interval)
+                    await self._await_inflight(local)
                     trace.waited = True
                     continue
                 record = await self._aread_settled(trace)
@@ -1058,6 +1407,8 @@ class Once:
                     return _loads(payload)
             self._settled(trace, record)
             raise _error_for(key, h, record)
+        finally:
+            self._release_key_alock(slot, lock)
 
     async def _astep(self, key: str, step: Callable[..., R], *args: Any) -> R:
         """Run a claiming store step in a worker thread.
@@ -1095,6 +1446,8 @@ class Once:
 
     async def _aread_settled(self, trace: _Trace) -> Record | None:
         record = await asyncio.to_thread(self.store.get, trace.key)
+        if record is None or record.status is not Status.PENDING or self.wait <= 0:
+            return record
         deadline = time.monotonic() + self.wait
         while (
             record is not None and record.status is Status.PENDING and time.monotonic() < deadline
@@ -1200,15 +1553,28 @@ class Once:
         return _loads(payload)
 
 
+def _resolve_future(fut: asyncio.Future[None]) -> None:
+    if not fut.done():
+        fut.set_result(None)
+
+
 def _verify_extra(verify: Verifier, record: Record) -> dict[str, Any]:
     """``stored=`` for a verify function that has a ``stored`` parameter."""
+    wants: bool | None
     try:
-        wants = "stored" in inspect.signature(verify).parameters
-    except (TypeError, ValueError):
-        return {}
+        wants = _VERIFY_STORED_CACHE.get(verify)
+    except TypeError:
+        wants = None
+    if wants is None:
+        try:
+            wants = "stored" in inspect.signature(verify).parameters
+        except (TypeError, ValueError):
+            wants = False
+        with suppress(TypeError):
+            _VERIFY_STORED_CACHE[verify] = wants
     if not wants:
         return {}
-    return {"stored": None if record.args is None else json.loads(record.args)}
+    return {"stored": None if record.args is None else _LOADS(record.args)}
 
 
 async def _acall_verify(
@@ -1261,20 +1627,38 @@ def _copy(value: Any, memo: dict[int, Any]) -> Any:
     return type(value)(_copy(v, memo) for v in value)
 
 
-def _identity(key_fn: KeyFn, args: dict[str, Any], tool_name: str) -> Any:
-    """Run a tool's ``key`` callable and check what it returns.
+def _copy_args(args: dict[str, Any]) -> dict[str, Any]:
+    """Fast copy of bound call args, avoiding memo overhead when values are flat primitives."""
+    out: dict[str, Any] = {}
+    memo: dict[int, Any] | None = None
+    for k, v in args.items():
+        tv = type(v)
+        if tv is dict or tv is list or tv is tuple or tv is set:
+            if memo is None:
+                memo = {}
+            out[k] = _copy(v, memo)
+        else:
+            out[k] = v
+    return out
+
+
+def _identity_json(key_fn: KeyFn, args: dict[str, Any], tool_name: str) -> str:
+    """Run a tool's ``key`` callable, validate it, and return its canonical JSON.
 
     It gets a copy of the args, so changing them doesn't change the call.
     """
     try:
-        value = key_fn(_copy(args, {}))
+        value = key_fn(_copy_args(args))
     except Exception as exc:
         raise ValueError(f"key for {tool_name!r} raised {exc!r}") from exc
     if value is None or (isinstance(value, (str, list, tuple, dict)) and not value):
         raise ValueError(f"key for {tool_name!r} returned {value!r}, need a non-empty value")
-    if not _is_json(value):
-        raise TypeError(f"key for {tool_name!r} returned {type(value).__name__}, need JSON")
-    return value
+    try:
+        return canonical_json(value)
+    except (TypeError, ValueError) as exc:
+        raise TypeError(
+            f"key for {tool_name!r} returned {type(value).__name__}, need JSON"
+        ) from exc
 
 
 def _is_json(value: Any) -> bool:
@@ -1298,13 +1682,13 @@ def _verified(outcome: Any, verify: Any, tool_name: str) -> str:
 
 def _dumps(value: Any) -> str:
     try:
-        return json.dumps(value, allow_nan=False)
+        return _DUMPS_ENCODE(value)
     except (TypeError, ValueError) as exc:
         raise TypeError(str(exc)) from exc
 
 
 def _loads(payload: str | None) -> Any:
-    return json.loads(payload) if payload is not None else None
+    return _LOADS(payload) if payload is not None else None
 
 
 def _error_for(key: str, h: str, record: Record | None) -> Exception:
