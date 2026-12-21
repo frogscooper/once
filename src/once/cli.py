@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from .core import Once
 from .store import Record, SQLiteStore, Status, Store, is_postgres_dsn
 
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
@@ -78,7 +80,78 @@ def _parser() -> argparse.ArgumentParser:
         choices=[*_STATUSES, "all"],
         help="statuses to delete with --older-than, repeatable (default: done)",
     )
+
+    proxy = sub.add_parser(
+        "mcp-proxy",
+        parents=[common],
+        help="proxy a stdio MCP server and guard tool calls with once",
+    )
+    proxy.add_argument("--scope", default=None, help="default scope for proxied calls")
+    proxy.add_argument(
+        "--scope-arg",
+        default=None,
+        help="tool argument name whose value becomes the scope (e.g. order_id)",
+    )
+    proxy.add_argument(
+        "--tool",
+        action="append",
+        dest="tools",
+        default=None,
+        help="only guard this tool (repeatable; default: all non-readonly tools)",
+    )
+    proxy.add_argument(
+        "--exclude-tool",
+        action="append",
+        dest="exclude_tools",
+        default=[],
+        help="pass this tool straight through unguarded (repeatable)",
+    )
+    proxy.add_argument(
+        "--guard-readonly",
+        action="store_true",
+        help="also guard tools annotated with readOnlyHint=true",
+    )
+    proxy.add_argument("--ttl", type=parse_age, default=None, metavar="AGE", help="result TTL")
+    proxy.add_argument(
+        "--timeout", type=float, default=None, metavar="SECONDS", help="per-call timeout in seconds"
+    )
+    proxy.add_argument(
+        "upstream",
+        nargs=argparse.REMAINDER,
+        help="upstream MCP server command (prefix with --)",
+    )
     return parser
+
+
+def _run_mcp_proxy(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    from .integrations.mcp_proxy import MCPProxy
+
+    upstream: list[str] = list(args.upstream)
+    if upstream and upstream[0] == "--":
+        upstream = upstream[1:]
+    if not upstream:
+        parser.error("mcp-proxy needs an upstream command after --")
+
+    if is_postgres_dsn(args.db):
+        from .postgres import PostgresStore
+
+        once = Once(store=PostgresStore(args.db, table=args.table))
+    else:
+        once = Once(args.db)
+    proxy = MCPProxy(
+        once,
+        tools=args.tools,
+        exclude_tools=args.exclude_tools,
+        skip_readonly=not args.guard_readonly,
+        scope=args.scope,
+        scope_arg=args.scope_arg,
+        ttl=args.ttl,
+        timeout=args.timeout,
+    )
+    try:
+        return asyncio.run(proxy.run_stdio(upstream))
+    finally:
+        once.close()
 
 
 def _open(path: str, table: str) -> Store:
@@ -151,6 +224,8 @@ def _show(record: Record) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.command == "mcp-proxy":
+        return _run_mcp_proxy(parser, args)
     if args.command == "gc" and args.older_than is None and not args.expired:
         parser.error("gc needs --older-than, --expired, or both")
     try:

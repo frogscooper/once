@@ -11,8 +11,40 @@ use std::ptr;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyString};
 use smallvec::SmallVec;
+
+struct RichTypes {
+    uuid_cls: Py<PyAny>,
+    date_cls: Py<PyAny>,
+    time_cls: Py<PyAny>,
+    decimal_cls: Py<PyAny>,
+    path_cls: Py<PyAny>,
+    enum_cls: Py<PyAny>,
+}
+
+static RICH_TYPES: PyOnceLock<RichTypes> = PyOnceLock::new();
+
+fn rich_types(py: Python<'_>) -> PyResult<&'static RichTypes> {
+    RICH_TYPES.get_or_try_init(py, || {
+        let uuid_cls = py.import("uuid")?.getattr("UUID")?.unbind();
+        let dt_mod = py.import("datetime")?;
+        let date_cls = dt_mod.getattr("date")?.unbind();
+        let time_cls = dt_mod.getattr("time")?.unbind();
+        let decimal_cls = py.import("decimal")?.getattr("Decimal")?.unbind();
+        let path_cls = py.import("pathlib")?.getattr("PurePath")?.unbind();
+        let enum_cls = py.import("enum")?.getattr("Enum")?.unbind();
+        Ok(RichTypes {
+            uuid_cls,
+            date_cls,
+            time_cls,
+            decimal_cls,
+            path_cls,
+            enum_cls,
+        })
+    })
+}
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 const MAX_DEPTH: usize = 512;
@@ -226,6 +258,229 @@ pub(crate) unsafe fn write_value(
         }
         if ffi::PyTuple_Check(ptr) != 0 {
             return write_py_tuple(py, ptr, out, sort_keys, ensure_ascii, markers);
+        }
+
+        // Rich Python types (cold path: zero overhead for standard JSON primitives/containers).
+        write_rich_value(py, ptr, out, sort_keys, ensure_ascii, markers)
+    }
+}
+
+unsafe fn write_py_set(
+    py: Python<'_>,
+    ptr: *mut ffi::PyObject,
+    out: &mut Vec<u8>,
+    sort_keys: bool,
+    ensure_ascii: bool,
+    markers: &mut SmallVec<[*mut ffi::PyObject; 16]>,
+) -> PyResult<()> {
+    unsafe {
+        let len = ffi::PySet_GET_SIZE(ptr);
+        if len == 0 {
+            out.extend_from_slice(b"[]");
+            return Ok(());
+        }
+        if markers.contains(&ptr) {
+            return Err(PyValueError::new_err("Circular reference detected"));
+        }
+        if markers.len() >= MAX_DEPTH {
+            return Err(PyValueError::new_err("Maximum recursion depth exceeded"));
+        }
+        markers.push(ptr);
+
+        let iter = ffi::PyObject_GetIter(ptr);
+        if iter.is_null() {
+            markers.pop();
+            return Err(PyErr::fetch(py));
+        }
+
+        let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(len as usize);
+        loop {
+            let item = ffi::PyIter_Next(iter);
+            if item.is_null() {
+                if !ffi::PyErr_Occurred().is_null() {
+                    ffi::Py_DECREF(iter);
+                    markers.pop();
+                    return Err(PyErr::fetch(py));
+                }
+                break;
+            }
+            let mut buf = Vec::with_capacity(32);
+            let res = write_value(py, item, &mut buf, sort_keys, ensure_ascii, markers);
+            ffi::Py_DECREF(item);
+            if let Err(e) = res {
+                ffi::Py_DECREF(iter);
+                markers.pop();
+                return Err(e);
+            }
+            encoded.push(buf);
+        }
+        ffi::Py_DECREF(iter);
+        markers.pop();
+
+        // Sort encoded representations so set/frozenset serialization is deterministic.
+        encoded.sort_unstable();
+        out.push(b'[');
+        for (idx, buf) in encoded.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(buf);
+        }
+        out.push(b']');
+        Ok(())
+    }
+}
+
+unsafe fn write_rich_value(
+    py: Python<'_>,
+    ptr: *mut ffi::PyObject,
+    out: &mut Vec<u8>,
+    sort_keys: bool,
+    ensure_ascii: bool,
+    markers: &mut SmallVec<[*mut ffi::PyObject; 16]>,
+) -> PyResult<()> {
+    unsafe {
+        // set / frozenset: fast C-API check, no Python imports needed
+        if ffi::PyAnySet_Check(ptr) != 0 {
+            return write_py_set(py, ptr, out, sort_keys, ensure_ascii, markers);
+        }
+
+        let tp = ffi::Py_TYPE(ptr);
+        let obj = Bound::from_borrowed_ptr(py, ptr);
+
+        // Stdlib rich scalar types (UUID, date/datetime/time, Decimal, Path, Enum)
+        let types = rich_types(py)?;
+
+        if ffi::PyObject_IsInstance(ptr, types.uuid_cls.as_ptr()) == 1
+            || ffi::PyObject_IsInstance(ptr, types.path_cls.as_ptr()) == 1
+        {
+            let s = obj.str()?;
+            write_py_str(s.as_ptr(), out, ensure_ascii);
+            return Ok(());
+        }
+
+        if ffi::PyObject_IsInstance(ptr, types.date_cls.as_ptr()) == 1
+            || ffi::PyObject_IsInstance(ptr, types.time_cls.as_ptr()) == 1
+        {
+            let iso = obj.call_method0("isoformat")?;
+            if ffi::PyUnicode_Check(iso.as_ptr()) == 0 {
+                return Err(PyTypeError::new_err("isoformat() did not return str"));
+            }
+            write_py_str(iso.as_ptr(), out, ensure_ascii);
+            return Ok(());
+        }
+
+        if ffi::PyObject_IsInstance(ptr, types.decimal_cls.as_ptr()) == 1 {
+            let finite: bool = obj.call_method0("is_finite")?.extract()?;
+            if !finite {
+                return Err(PyValueError::new_err(
+                    "Out of range Decimal values are not JSON compliant",
+                ));
+            }
+            let s = obj.str()?;
+            write_py_str(s.as_ptr(), out, ensure_ascii);
+            return Ok(());
+        }
+
+        if ffi::PyObject_IsInstance(ptr, types.enum_cls.as_ptr()) == 1 {
+            if markers.contains(&ptr) {
+                return Err(PyValueError::new_err("Circular reference detected"));
+            }
+            if markers.len() >= MAX_DEPTH {
+                return Err(PyValueError::new_err("Maximum recursion depth exceeded"));
+            }
+            let val = obj.getattr("value")?;
+            markers.push(ptr);
+            let res = write_value(py, val.as_ptr(), out, sort_keys, ensure_ascii, markers);
+            markers.pop();
+            return res;
+        }
+
+        // Duck-typed Pydantic v2 BaseModel and dataclasses instances (not classes themselves)
+        if ffi::PyType_Check(ptr) == 0 {
+            let tp_obj = Bound::from_borrowed_ptr(py, tp as *mut ffi::PyObject);
+
+            // Pydantic v2: type has `model_fields` and instance has callable `model_dump`
+            if tp_obj.hasattr("model_fields")? {
+                if let Ok(dump_fn) = obj.getattr("model_dump") {
+                    if dump_fn.is_callable() {
+                        if markers.contains(&ptr) {
+                            return Err(PyValueError::new_err("Circular reference detected"));
+                        }
+                        if markers.len() >= MAX_DEPTH {
+                            return Err(PyValueError::new_err("Maximum recursion depth exceeded"));
+                        }
+                        let kwargs = PyDict::new(py);
+                        kwargs.set_item("mode", "json")?;
+                        let dumped = dump_fn.call((), Some(&kwargs))?;
+                        markers.push(ptr);
+                        let res = write_value(
+                            py,
+                            dumped.as_ptr(),
+                            out,
+                            sort_keys,
+                            ensure_ascii,
+                            markers,
+                        );
+                        markers.pop();
+                        return res;
+                    }
+                }
+            }
+
+            // Dataclass instance: type has dict `__dataclass_fields__`
+            if let Ok(dc_fields) = tp_obj.getattr("__dataclass_fields__") {
+                if ffi::PyDict_Check(dc_fields.as_ptr()) != 0 {
+                    if markers.contains(&ptr) {
+                        return Err(PyValueError::new_err("Circular reference detected"));
+                    }
+                    if markers.len() >= MAX_DEPTH {
+                        return Err(PyValueError::new_err("Maximum recursion depth exceeded"));
+                    }
+                    let dc_ptr = dc_fields.as_ptr();
+                    let len = ffi::PyDict_Size(dc_ptr);
+                    if len == 0 {
+                        out.extend_from_slice(b"{}");
+                        return Ok(());
+                    }
+                    let mut field_names: SmallVec<[*mut ffi::PyObject; 16]> =
+                        SmallVec::with_capacity(len as usize);
+                    let mut pos: ffi::Py_ssize_t = 0;
+                    let mut fkey: *mut ffi::PyObject = ptr::null_mut();
+                    let mut fval: *mut ffi::PyObject = ptr::null_mut();
+                    while ffi::PyDict_Next(dc_ptr, &mut pos, &mut fkey, &mut fval) != 0 {
+                        if ffi::PyUnicode_Check(fkey) != 0 {
+                            field_names.push(fkey);
+                        }
+                    }
+                    if sort_keys && field_names.len() > 1 {
+                        field_names.sort_unstable_by(|a, b| cmp_py_str(*a, *b));
+                    }
+                    markers.push(ptr);
+                    out.push(b'{');
+                    for (idx, &name_ptr) in field_names.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(b',');
+                        }
+                        write_py_str(name_ptr, out, ensure_ascii);
+                        out.push(b':');
+                        let attr = ffi::PyObject_GetAttr(ptr, name_ptr);
+                        if attr.is_null() {
+                            markers.pop();
+                            return Err(PyErr::fetch(py));
+                        }
+                        let res = write_value(py, attr, out, sort_keys, ensure_ascii, markers);
+                        ffi::Py_DECREF(attr);
+                        if let Err(e) = res {
+                            markers.pop();
+                            return Err(e);
+                        }
+                    }
+                    out.push(b'}');
+                    markers.pop();
+                    return Ok(());
+                }
+            }
         }
 
         let name_ptr = (*tp).tp_name;
