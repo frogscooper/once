@@ -162,27 +162,27 @@ class PostgresStore:
 
         if self._pool is not None and self._pool_sem is not None:
             self._pool_sem.acquire()
-            conn: psycopg.Connection[Any] | None = None
+            pooled: psycopg.Connection[Any] | None = None
             try:
                 while True:
                     try:
                         candidate = self._pool.get_nowait()
                     except queue.Empty:
-                        conn = self._open_conn()
+                        pooled = self._open_conn()
                         break
                     if candidate.closed or candidate.broken:
                         continue
-                    conn = candidate
+                    pooled = candidate
                     break
-                yield conn
+                yield pooled
             finally:
-                if conn is not None and not (conn.closed or conn.broken):
+                if pooled is not None and not (pooled.closed or pooled.broken):
                     try:
-                        self._pool.put_nowait(conn)
+                        self._pool.put_nowait(pooled)
                     except queue.Full:
-                        conn.close()
-                elif conn is not None and not conn.closed:
-                    conn.close()
+                        pooled.close()
+                elif pooled is not None and not pooled.closed:
+                    pooled.close()
                 self._pool_sem.release()
             return
 
