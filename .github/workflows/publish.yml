@@ -57,7 +57,7 @@ jobs:
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --out dist -i 3.10 3.11 3.12 3.13 3.14 3.15 3.14t 3.15t
           manylinux: musllinux_1_2
       - uses: actions/upload-artifact@v4
         with:
