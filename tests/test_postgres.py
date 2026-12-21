@@ -223,3 +223,75 @@ def test_sqlalchemy_style_dsn_opens_postgres(pg_schema: str) -> None:
     assert isinstance(store, PostgresStore)
     with Once(store=store) as once:
         assert once.execute(lambda: 1, key="k") == 1
+
+
+def test_pool_argument_validation() -> None:
+    pytest.importorskip("psycopg")
+    from contextlib import nullcontext
+    from typing import Any
+
+    from once.postgres import PostgresStore
+
+    class _DummyPool:
+        def connection(self) -> Any:
+            return nullcontext()
+
+    with pytest.raises(ValueError, match="pool_size must be 1"):
+        PostgresStore("postgresql://localhost/x", pool_size=0, create=False)
+    with pytest.raises(ValueError, match="not both"):
+        PostgresStore("postgresql://localhost/x", pool_size=4, pool=_DummyPool(), create=False)
+    with pytest.raises(ValueError, match="dsn is required"):
+        PostgresStore("", create=False)
+
+
+def test_pooled_store_concurrent_and_external_pool(pg_schema: str) -> None:
+    from contextlib import contextmanager
+    from typing import Any
+
+    import psycopg
+
+    from once.postgres import PostgresStore
+
+    # Built-in pool_size > 1 handles concurrent threads cleanly.
+    store = PostgresStore(pg_schema, table="pooled_effects", pool_size=4)
+    try:
+        once = Once(store=store)
+        errors: list[BaseException] = []
+
+        def worker(i: int) -> None:
+            try:
+                assert once.execute(lambda v=i: v * 2, key=f"k_{i}") == i * 2
+                assert once.execute(lambda v=i: -1, key=f"k_{i}") == i * 2
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+    finally:
+        store._execute("DROP TABLE {table}")
+        store.close()
+
+    # External pool protocol (like psycopg_pool.ConnectionPool) works and isn't closed by close().
+    closed = False
+    shared_conn = psycopg.connect(pg_schema, autocommit=False)
+
+    class _ExternalPool:
+        @contextmanager
+        def connection(self) -> Any:
+            yield shared_conn
+
+    ext_store = PostgresStore(table="ext_pooled_effects", pool=_ExternalPool())
+    try:
+        with Once(store=ext_store) as once:
+            assert once.execute(lambda: "ext", key="e1") == "ext"
+            assert once.execute(lambda: "other", key="e1") == "ext"
+        assert not shared_conn.closed
+    finally:
+        ext_store._execute("DROP TABLE {table}")
+        shared_conn.close()
+        closed = True
+    assert closed

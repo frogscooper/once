@@ -41,6 +41,38 @@ jobs:
           name: wheels-linux-${{ matrix.target }}
           path: dist
 
+  musllinux:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            runner: ubuntu-latest
+          - target: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: >-
+            --release --out dist -i
+            /opt/python/cp310-cp310/bin/python
+            /opt/python/cp311-cp311/bin/python
+            /opt/python/cp312-cp312/bin/python
+            /opt/python/cp313-cp313/bin/python
+            /opt/python/cp314-cp314/bin/python
+            /opt/python/cp315-cp315/bin/python
+            /opt/python/cp314-cp314t/bin/python
+            /opt/python/cp315-cp315t/bin/python
+          manylinux: musllinux_1_2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-musllinux-${{ matrix.target }}
+          path: dist
+
   macos:
     # Cross-compile universal2 (arm64 + x86_64) wheels on Linux with Zig so
     # releases don't block on GitHub's hosted macOS runner queue.
@@ -58,7 +90,7 @@ jobs:
         with:
           version: "0.16.0"
       - run: pip install "maturin>=1.16,<2.0"
-      - run: maturin build --release --target universal2-apple-darwin --zig -i 3.10 3.11 3.12 3.13 3.14 3.15 --out dist
+      - run: maturin build --release --target universal2-apple-darwin --zig -i 3.10 3.11 3.12 3.13 3.14 3.15 3.14t 3.15t --out dist
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-universal2
@@ -88,6 +120,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14t"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15t"
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -112,7 +153,7 @@ jobs:
           path: dist
 
   publish:
-    needs: [linux, macos, windows, sdist]
+    needs: [linux, musllinux, macos, windows, sdist]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:

@@ -47,14 +47,25 @@ once = Once(store=PostgresStore("postgresql://user:pass@db/app", table="agent.ef
 ```
 
 ```python
-PostgresStore(dsn, *, table="once_effects", create=True, connect_timeout=10.0, statement_timeout=30.0)
+PostgresStore(
+    dsn="",
+    *,
+    table="once_effects",
+    create=True,
+    connect_timeout=10.0,
+    statement_timeout=30.0,
+    pool_size=None,
+    pool=None,
+)
 ```
 
-- `dsn` is a libpq connection string or `postgresql://` URL.
+- `dsn` is a libpq connection string or `postgresql://` URL (required unless `pool=` is given).
 - `table` may be schema qualified, like `"agent.effects"`. The schema must already exist. Anything else with dots in it raises `ValueError`.
 - `create=False` skips `CREATE TABLE`, for a table you manage yourself. It still runs the one-time migrations on an older table, adding the `expires_at` column and its index and the `args` column (`ALTER TABLE ... ADD COLUMN` and `CREATE INDEX`), so the database user needs those rights once, or you add the column and index yourself.
 - `connect_timeout` is in seconds.
 - `statement_timeout` is how many seconds one statement may run before the server cancels it, with `SET statement_timeout` on each new connection. Every statement here is a single-row read or write, so 30 is generous; it is there so a lock or a stuck server fails the call instead of hanging it. `None` leaves the server setting alone.
+- `pool_size` sets the maximum number of concurrent connections managed by the store (defaults to 1). Set higher (e.g. `pool_size=8`) for concurrent multi-threaded or async worker workloads.
+- `pool` accepts an existing `psycopg_pool.ConnectionPool` (or any object with a `connection()` context manager). Cannot be combined with `pool_size`. External pools are left open by `close()`.
 
 Everything works the same as with SQLite: statuses, `verify`, `stale_after`, `ttl`, `aexecute`, `reset`, `records` and `purge`. The claim is the same `INSERT ... ON CONFLICT DO NOTHING`, and finishing or taking over a record is an `UPDATE` that only matches if the row is unchanged, so the database decides who runs a call, not anything in your process.
 

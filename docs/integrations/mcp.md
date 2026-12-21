@@ -57,3 +57,28 @@ The context argument is found by its `Context` annotation or the names `ctx` and
 A session id only scopes one client session. Retries from a reconnected client get a new session, so for effects that must happen once per order or per job, use `scope_arg`.
 
 `examples/mcp_server.py` in the repo is a runnable server.
+
+## MCP Proxy (any third-party server)
+
+To guard a third-party MCP server without modifying its code, put `once mcp-proxy` in front of it:
+
+```bash
+once mcp-proxy --db stripe.db --scope-arg order_id -- npx -y @stripe/mcp
+```
+
+Or in an MCP client config (Claude Desktop, Cursor, etc.):
+
+```json
+{
+  "mcpServers": {
+    "stripe": {
+      "command": "once",
+      "args": ["mcp-proxy", "--db", "stripe.db", "--scope-arg", "order_id", "--", "npx", "-y", "@stripe/mcp"]
+    }
+  }
+}
+```
+
+`once mcp-proxy` speaks MCP JSON-RPC 2.0 directly (no extra packages required). It passively inspects `tools/list` responses and skips tools annotated with `readOnlyHint: true` unless `--guard-readonly` is passed. Use `--tool NAME` (allowlist), `--exclude-tool NAME` (denylist), `--scope`, `--ttl`, and `--timeout` to customize behavior.
+
+Programmatically, use `once.integrations.mcp.MCPProxy` (`handle_message` for custom transports or `run_stdio` for subprocesses).

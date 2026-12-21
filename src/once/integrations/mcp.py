@@ -26,6 +26,9 @@ from typing import Any, ParamSpec, TypeVar, overload
 from ..core import TTL, KeyFn, Once, Verifier
 from ..intent import Intent
 from ._wrap import find_param, wrap
+from .mcp_proxy import MCPProxy
+
+__all__ = ["SESSION_HEADER", "MCPProxy", "once_tool", "session_id"]
 
 P = ParamSpec("P")
 R = TypeVar("R")
