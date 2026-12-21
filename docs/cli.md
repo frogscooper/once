@@ -14,6 +14,7 @@ once gc --expired                # delete done records whose ttl has passed
 once gc --older-than 7d          # delete done records not updated for 7 days
 once gc --older-than 30d --status failed --status done
 once gc --older-than 30d --status all
+once mcp-proxy --db once.db --scope-arg order_id -- npx -y @stripe/mcp
 ```
 
 ## Options
@@ -23,7 +24,7 @@ Every command takes:
 - `--db`: a SQLite file or a `postgresql://` URL. Defaults to `$ONCE_DB`, else `once.db`.
 - `--table`: the Postgres table. Defaults to `$ONCE_TABLE`, else `once_effects`. Ignored for SQLite.
 
-The CLI never creates anything. A missing SQLite file or Postgres table is an error (exit code 1).
+The inspection/cleanup commands (`ls`, `show`, `reset`, `gc`) never create anything; a missing SQLite file or Postgres table is an error (exit code 1). `mcp-proxy` opens or creates the database like `Once(...)`.
 
 ## gc
 
@@ -40,3 +41,23 @@ Deleting pending or unknown records lets those calls run again, so pick statuses
 In `ls` output, tabs, line breaks and backslashes in errors are escaped (`\t`, `\n`, `\\`) so each record is one line.
 
 `show` and `reset` match a unique key prefix, and fail if the prefix matches no key or more than one.
+
+## mcp-proxy
+
+`once mcp-proxy` sits in front of any third-party stdio MCP server and guards `tools/call` requests with `Once` without modifying server code (no extra packages required):
+
+```
+once mcp-proxy --db stripe.db --scope-arg order_id -- npx -y @stripe/mcp
+```
+
+Options:
+
+- `--scope SCOPE`: default scope for proxied calls.
+- `--scope-arg ARG`: tool argument name whose value becomes the scope (e.g. `order_id`).
+- `--tool NAME`: allowlist a tool to guard (repeatable; default: all non-readonly tools).
+- `--exclude-tool NAME`: pass a tool straight through unguarded (repeatable).
+- `--guard-readonly`: also guard tools annotated with `readOnlyHint: true` in `tools/list`.
+- `--ttl AGE`: result TTL (e.g. `1h`, `7d`).
+- `--timeout SECONDS`: per-call timeout in seconds.
+
+See [MCP Proxy](integrations/mcp.md#mcp-proxy-any-third-party-server) for MCP client configuration examples.

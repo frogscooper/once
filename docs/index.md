@@ -26,7 +26,7 @@ with once.scope("order_456"):
 pip install agent-once
 ```
 
-The import name is `once`. It needs Python 3.10 or newer and has no runtime dependencies. Wheels for Linux, macOS and Windows bundle the Rust core and SQLite; building from the sdist needs a Rust toolchain. Extras add optional pieces:
+The import name is `once`. It needs Python 3.10 or newer and has no runtime dependencies. Wheels for Linux (`manylinux` and `musllinux`/Alpine), macOS (`universal2`), and Windows bundle the Rust core and SQLite; building from the sdist needs a Rust toolchain. Extras add optional pieces:
 
 | extra | adds |
 |-------|------|
@@ -46,11 +46,11 @@ Key, hash and JSON handling runs in a small Rust extension (`once._native`), and
 - [Concepts](concepts.md): statuses, unknown outcomes, `verify`, `stale_after`, scopes and keys.
 - [Intents](intents.md): replay when a retry rounds an amount or rewords a memo, with a tolerance per field.
 - [Expiry and gc](ttl.md): let a result run again after a while.
-- [Backends](backends.md): SQLite, Postgres, or your own store.
+- [Backends](backends.md): SQLite, pooled Postgres, or your own store.
 - [Verifiers](verifiers.md): ready-made `verify` callbacks for Stripe and HTTP.
 - [Hooks and OpenTelemetry](hooks.md): see what each call did.
-- [Integrations](integrations/index.md): MCP, LangChain, OpenAI Agents SDK, Pydantic AI, CrewAI.
-- [CLI](cli.md): inspect and clean up the database.
+- [Integrations](integrations/index.md): MCP (including `once mcp-proxy` for any third-party server), LangChain, OpenAI Agents SDK, Pydantic AI, CrewAI.
+- [CLI](cli.md): inspect, clean up, and proxy MCP servers.
 - [Why not just X](why-not.md): Stripe keys, Temporal, a Redis lock.
 
 `once` is at-most-once, not exactly-once. If a process dies after the effect happened but before the result was written, the call is not run again on its own. [Concepts](concepts.md#stale_after) explains what happens then and how `verify` closes the gap.

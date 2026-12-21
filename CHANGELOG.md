@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 (2026-12-20)
+
+- **Zero-dependency MCP proxy** (`once mcp-proxy` CLI and `once.integrations.mcp.MCPProxy`): sit in front of any third-party stdio MCP server and guard `tools/call` requests with `Once` without modifying server code. Automatically skips tools annotated with `readOnlyHint: true` in `tools/list`, preserves request IDs on replay, and maps `OnceError`s to structured JSON-RPC `-32000` errors.
+- **Rich Python type serialization** in the Rust core (`rust/json.rs`): native cold-path support (zero overhead on primitive JSON types) for Pydantic v2 models (`model_dump(mode="json")`), `dataclasses`, `UUID`, `Decimal` (rejecting non-finite values), `datetime`/`date`/`time`, `Enum`, `Path`, and `set`/`frozenset` (canonically sorted), with cycle and recursion-depth guards.
+- **Pooled `PostgresStore`**: added `pool_size=` for built-in concurrent multi-connection pooling (zero extra deps) and `pool=` to share an existing `psycopg_pool.ConnectionPool` (left open by `close()`).
+- **Expanded prebuilt wheel matrix**: added `musllinux_1_2` (`x86_64` + `aarch64`) wheels for Alpine Docker images, plus Python `3.15` and free-threaded `3.14t`/`3.15t` builds across Linux, macOS, and Windows.
+- **PyPI polish**: bumped development status to `4 - Beta`, expanded PyPI keywords and classifiers, and updated `README.md` with a benchmark table from `benchmarks/bench.py` and MCP proxy quickstart.
+
 ## 0.3.0 (2026-12-05)
 
 - Native Rust acceleration core (`once._native` via PyO3 + Maturin) with direct CPython `vectorcall` tool wrappers, hardware-accelerated SHA-256 key/hash generation, bundled SQLite with prepared statements, non-blocking async SQLite claims/finishes, and a zero-syscall WAL `-shm` header-validated replay cache (100×–270× faster replays, 18×–25× faster file-backed cold writes). Prebuilt wheels are published for Linux, macOS, and Windows.
